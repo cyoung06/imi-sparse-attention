@@ -132,8 +132,32 @@ Prefill speed (identical for all methods): `1,169 / 1,124 / 1,039 / 898 tok/s` a
 - **Takeaway:** On 4× RTX 3090, **`imi-m1730` beats every baseline** at `256K × 1` (**+24.8%** vs. Dense, **+4.9%** vs. Quest, **+0.9%** vs. IVF) and at `128K × 4` (**+30.1%** vs. Dense, **+6.1%** vs. Quest, **+0.6%** vs. IVF), while keeping decode latency nearly flat across an 8× context increase (`15.49 → 16.29 ms/tok`).
 
 ### 4.3 Standard All-Attention Model (`Qwen2.5-14B-Instruct-1M`, `d = 128`, 48/48 Attention Layers)
-- Generalized `sparse-d128.cu` (`IMI`, `Quest`, `IVF`) verified exact against Dense FA (`rel_l2 = 0.00018`, `max_abs = 0.00022` for all three methods).
-- Initial TP4 `128K × 1` preview: Dense `58.66 tok/s` → **`imi-m1730` `63.88 tok/s` (+8.9%)** *(full `32K → 256K`, batched `64K × 4` / `128K × 2`, and 128K LongPPL running detached on 4× 3090 now)*.
+
+Generalized `sparse-d128.cu` (`IMI`, `Quest`, `IVF`) verified exact against Dense FA (`rel_l2 = 0.00018`, `max_abs = 0.00022` for all three methods).
+
+#### A. TP4 GPU-Resident Speed on 4× RTX 3090 (steady-state decode, `-ntg 128`)
+| Shape (`Ctx × B`) | `dense` (tok/s · ms) | `imi-m1730` | `quest-512` | `ivf-128` | **IMI vs. Dense / Quest** |
+|---|---:|---:|---:|---:|---|
+| **32K × 1** | 88.86 · 11.25 ms | 52.33* | 82.73 | 82.98 | *(pre-Ph1 opt)* |
+| **64K × 1** | 76.24 · 13.12 ms | 58.94* | 78.52 | **81.39** | *(pre-Ph1 opt)* |
+| **128K × 1** | 58.68 · 17.04 ms | **71.76** · 13.94 ms | 73.56 | **80.18** | **+22.3%** / −2.4% |
+| **256K × 1** | 40.31 · 24.81 ms | **68.27** · 14.65 ms | 64.80 | **75.76** | **+69.4% (1.69×)** / **+5.4%** |
+| **64K × 4** (256K) | 141.55 | 156.08* | 161.33 | **183.13** | **+10.3%*** |
+| **128K × 2** (256K) | 76.55 | 103.51* | 106.71 | **121.07** | **+35.2%*** |
+
+*\*Rows marked `*` were measured before the multi-block Phase-1 parallelization of `imi128_step_kernel` (which boosted `128K × 1` from `63.95 → 71.76 tok/s` and `256K × 1` from `64.87 → 68.27 tok/s`). On this 100%-attention model, Dense slows from `11.25 → 24.81 ms/tok` (**>55% of step time is KV attention at `256K × 1`**), and `imi-m1730` delivers **1.69× end-to-end speedup** while overtaking `quest-512` by **+5.4%**.*
+
+#### B. Attention-Sink Ablation & LongPPL @ 128K Prose (4,096 tokens, 37 key tokens at `LSD > 1.0`)
+| Variant | Std PPL (4K tok) | vs. Dense | **LongPPL (`LSD>1.0`, 37 tok)** | **vs. Dense** | **Key dNLL** |
+|---|---:|---:|---:|---:|---:|
+| **`dense_long`** | 7.6221 | +0.00% | **5.7320** | +0.00% | +0.0000 |
+| **`dense_short` ($W=1024$)** | 7.8508 | +3.00% | 49.5522 | +764.48% | +2.1570 |
+| `imi-m1730` *(no sink pin)* | 8.4559 | +10.94% | 7.4599 | +30.14% | +0.2635 |
+| **`imi-m1730` *(pin sinks 0..15)*** | **7.7189** | **+1.27%** | **6.2903** | **+9.74%** | **+0.0929** |
+| **`quest-512`** | 7.7027 | +1.06% | 6.3573 | +10.91% | +0.1035 |
+| **`ivf-128`** | 7.6849 | +0.82% | **6.1284** | **+6.92%** | +0.0669 |
+
+- **Key architectural finding:** Unlike `Qwen3.8-27B` (zero attention sinks), `Qwen2.5-14B-Instruct-1M` relies heavily on attention sinks at positions `0..15`. Pinning the first 16 sink tokens cuts IMI's LongPPL error by **3×** (`+30.14% → +9.74%`), **beating `quest-512` (`+10.91%`)** and recovering **95.7%** of the 2.16-nat long-context gain.
 
 ---
 

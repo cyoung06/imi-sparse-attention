@@ -584,7 +584,13 @@ __global__ void __launch_bounds__(FT, 1) imi128_step_kernel(
     phase0_status(wsa, n_units, h_kv, mask0, mstride, n_kv, W, U, 1, 0, red, s_hi, s_wcut, s_nidx, s_due);
 
     // Phase 1: compute t1, t2 (512 dots per Q head), sort t2, binary search top-M, mark postings
-    for (int task = b; task < n_units * G; task += (int)NB) {
+    // Split each (unit, head) task across bpt = max(1, NB / n_tasks) blocks so all SMs mark postings in parallel.
+    const int n_tasks = n_units * G;
+    const int bpt = n_tasks <= (int)NB ? (int)NB / n_tasks : 1;
+    for (int task = (n_tasks <= (int)NB ? b / bpt : b);
+         task < n_tasks && (n_tasks > (int)NB || b < n_tasks * bpt);
+         task += (n_tasks <= (int)NB ? n_tasks : (int)NB)) {
+        const int sub = n_tasks <= (int)NB ? b % bpt : 0;
         const int u = task / G, g = task % G;
         void* ws = wsa[u];
         if (s_nidx[u] <= 0) continue;
@@ -647,10 +653,12 @@ __global__ void __launch_bounds__(FT, 1) imi128_step_kernel(
 
         const int* off = P<int>(ws, O_IMI_OFF);
         ImiBlk* B = IMIB(ws);
-        for (int pb = w * 32; pb < tot; pb += FT) {
+        const int per_b = (tot + bpt - 1) / bpt;
+        const int p0 = sub * per_b, p1 = min(tot, p0 + per_b);
+        for (int pb = p0 + w * 32; pb < p1; pb += FT) {
             const int p = pb + lane;
             int o0 = 0, sz = 0;
-            if (p < tot) {
+            if (p < p1) {
                 int a = 0, bb = CB - 1;
                 while (a < bb) { const int m = (a + bb + 1) >> 1; if (prow[m] <= p) a = m; else bb = m - 1; }
                 const int cell = a * CB + i2s[p - prow[a]];
@@ -669,7 +677,7 @@ __global__ void __launch_bounds__(FT, 1) imi128_step_kernel(
     }
     grid_barrier(st0, NB);
 
-    // Phase 2: compact selected bits | local window W into rows[]
+    // Phase 2: compact selected bits | sink tokens (0..15) | local window W into rows[]
     for (int u = 0; u < n_units; ++u) {
         void* ws = wsa[u];
         CommonState* st = reinterpret_cast<CommonState*>(ws);
@@ -684,7 +692,7 @@ __global__ void __launch_bounds__(FT, 1) imi128_step_kernel(
                 word = __ldcg(&B[j].bits);
                 if (word) B[j].bits = 0u;
                 const int lo = j * 32;
-                unsigned add = 0;
+                unsigned add = (j == 0) ? 0xFFFFu : 0u; // pin first 16 attention-sink tokens
                 if (lo + 32 > wlo) for (int c = max(lo, wlo); c < min(lo + 32, n_kv); ++c) add |= 1u << (c - lo);
                 const unsigned w2 = word | add;
                 word = 0;
@@ -868,7 +876,7 @@ __global__ void __launch_bounds__(FT, 1) quest128_step_kernel(
                 word = __ldcg(&qb[j].bits);
                 if (word) qb[j].bits = 0u;
                 const int lo = j * 32;
-                unsigned add = 0;
+                unsigned add = (j == 0) ? 0xFFFFu : 0u; // pin first 16 attention-sink tokens
                 if (lo + 32 > wlo) for (int c = max(lo, wlo); c < min(lo + 32, n_kv); ++c) add |= 1u << (c - lo);
                 const unsigned w2 = word | add;
                 word = 0;
@@ -1174,7 +1182,7 @@ __global__ void __launch_bounds__(FT, 1) ivf128_step_kernel(
                 word = __ldcg(&qb[j].bits);
                 if (word) qb[j].bits = 0u;
                 const int lo = j * 32;
-                unsigned add = 0;
+                unsigned add = (j == 0) ? 0xFFFFu : 0u; // pin first 16 attention-sink tokens
                 if (lo + 32 > wlo) for (int c = max(lo, wlo); c < min(lo + 32, n_kv); ++c) add |= 1u << (c - lo);
                 const unsigned w2 = word | add;
                 word = 0;
