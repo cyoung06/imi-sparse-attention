@@ -1,0 +1,43 @@
+From 7fbe76b6ae577b3baf5f845710174fc5956e44dc Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Sat, 21 Nov 2026 17:57:27 +0000
+Subject: [PATCH 35/36] server: LLAMA_PP_VIEWS (pipeline views per
+ pure-generation step; 2 is best: 3 views 683 vs 874 tok/s)
+
+---
+ tools/server/server-context.cpp | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f0649ec19..ad9972ef9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3601,8 +3601,11 @@ private:
+         // their next token to the stage-0 host while this host computes the other view
+         static const int32_t pp_overlap_min = getenv("LLAMA_PP_OVERLAP_MIN") ? atoi(getenv("LLAMA_PP_OVERLAP_MIN")) : 48;
+         // small steps are weight-read bound: two half-size views would cost each host almost twice as much
++        bool pp_split_views = false;
+         if (!spec && llama_pp_active(ctx_tgt) && pp_n_gen == batch.size() && batch.size() >= std::max(2, pp_overlap_min)) {
+-            n_batch = (batch.size() + 1) / 2;
++            pp_split_views = true;
++            static const int32_t pp_views = std::max(2, getenv("LLAMA_PP_VIEWS") ? atoi(getenv("LLAMA_PP_VIEWS")) : 2);
++            n_batch = (batch.size() + pp_views - 1) / pp_views;
+         }
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+@@ -3620,8 +3623,10 @@ private:
+                     // move the head of the batch forward with the number of tokens we just processed
+                     off_next = off + n_tokens;
+ 
+-                    // on successful decode, restore the original batch size
+-                    n_batch = llama_n_batch(ctx_tgt);
++                    // on successful decode, restore the original batch size (or keep the pipeline view size)
++                    if (!pp_split_views) {
++                        n_batch = llama_n_batch(ctx_tgt);
++                    }
+                 } else {
+                     // try again with the updated n_batch
+                     continue;
+-- 
+2.43.0
+

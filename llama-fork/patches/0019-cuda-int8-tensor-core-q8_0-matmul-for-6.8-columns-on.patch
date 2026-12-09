@@ -1,0 +1,253 @@
+From d4a18b70b7ec318450bef6c7a4ee0088216e9366 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 14:20:23 +0000
+Subject: [PATCH 19/36] cuda: int8 tensor-core q8_0 matmul for 6..8 columns on
+ Turing (mm8.cuh), replaces MMQ in batched decode (np8 237.3 -> 244.7 tok/s);
+ GGML_CUDA_NO_MM8 / GGML_CUDA_MM8_MIN
+
+---
+ ggml/src/ggml-cuda/mm8.cuh | 181 +++++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq.cu |  27 +++++-
+ 2 files changed, 207 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-cuda/mm8.cuh
+
+diff --git a/ggml/src/ggml-cuda/mm8.cuh b/ggml/src/ggml-cuda/mm8.cuh
+new file mode 100644
+index 000000000..981d4b89d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mm8.cuh
+@@ -0,0 +1,181 @@
++// mm8 v2: q8_0 weights x q8_1 activations, 1..8 columns, int8 mma.m8n8k16 (sm75+).
++// W: nrows x K q8_0 rows; K % 256 == 0 (K/32 blocks, 8-block "octets" of 272 B); row bytes K/32*34 and the base must be
++// 16B-aligned. Y: NCOLS columns of block_q8_1 (36 B), column stride in blocks. dst[c*stride_dst + r].
++// Block = TR row tiles (8 rows each) x KSL K-slices (one octet = 4 block pairs = 272 B per row each), one warp per
++// (tile, slice). Each warp keeps the B fragments of its slice in registers (loaded once), streams its 8 x 272 B weight
++// slice per round with 16-byte loads into warp-private smem (prefetching the next round into registers), forms A
++// fragments from smem with a per-block k permutation, and the KSL partials are reduced once per round.
++#pragma once
++#include <cuda_fp16.h>
++#include <stdint.h>
++#include <cstdlib>
++
++static __device__ __forceinline__ void mm8v2_mma(int & c0, int & c1, int a, int b) {
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
++                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
++}
++
++#define MM8V2_MAXWARPS 24
++
++template <int NCOLS>
++static __global__ void __launch_bounds__(32 * MM8V2_MAXWARPS, 1)
++mm8v2_kernel(const uint8_t * __restrict__ W, const uint8_t * __restrict__ Y, float * __restrict__ dst,
++             int K, int nrows, int stride_col_y, int stride_dst, int KSL, int TR) {
++    extern __shared__ __align__(16) uint8_t smem[];
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const int g = lane >> 2, q = lane & 3;
++    const int ks = warp % KSL, tr = warp / KSL;
++    const int nwarps = KSL * TR;
++    uint32_t * ws = (uint32_t *) (smem + (size_t) warp * 8 * 272);             // [8 rows][68 words]
++    float * part = (float *) (smem + (size_t) nwarps * 8 * 272);               // [2][nwarps][64]
++
++    const int nb = K / 32;
++    const size_t rs = (size_t) nb * 34;
++    const int ntiles = (nrows + 7) >> 3;
++    const int ngroups = (ntiles + TR - 1) / TR;
++
++    // weight prefetch for the first round: chunk ci = lane + 32j -> row ci/17, 16B chunk ci%17 of this slice
++    uint4 pre[5];
++    auto issue = [&](int grp) {
++        const int tile = grp * TR + tr;
++#pragma unroll
++        for (int j = 0; j < 5; ++j) {
++            const int ci = lane + 32 * j;
++            if (ci < 136) {
++                const int r = ci / 17, ch = ci - r * 17;
++                int row = tile * 8 + r; row = row < nrows ? row : nrows - 1;
++                pre[j] = *(const uint4 *) (W + (size_t) row * rs + (size_t) ks * 272 + 16 * ch);
++            }
++        }
++    };
++    if ((int) blockIdx.x < ngroups) issue(blockIdx.x);
++
++    // B fragments for this slice (8 blocks) in registers, same permutation as the A words; scales for columns 2q, 2q+1.
++    // Staged through the (still unused) warp smem: coalesced loads of the slice's 8 blocks x NCOLS block_q8_1.
++    uint32_t bx[8], by[8];
++    float dx0[8], dx1[8];
++    {
++        uint32_t * xq = ws;                         // [jb][c][8] qs words (2048 B)
++        half * xdh = (half *) (ws + 8 * 8 * 8);     // [jb][c] scales (128 B)
++        constexpr int NW = NCOLS * 72;              // 8 blocks x 9 words per column
++        uint32_t v[(NW + 31) / 32];
++#pragma unroll
++        for (int j = 0; j < (NW + 31) / 32; ++j) {
++            const int e = lane + 32 * j;
++            if (e < NW) {
++                const int c = e / 72, r = e - c * 72;
++                v[j] = *(const uint32_t *) (Y + ((size_t) c * stride_col_y + ks * 8) * 36 + (size_t) r * 4);
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < (NW + 31) / 32; ++j) {
++            const int e = lane + 32 * j;
++            if (e < NW) {
++                const int c = e / 72, r = e - c * 72, jb = r / 9, w = r - jb * 9;
++                if (w == 0) xdh[jb * 8 + c] = __low2half(*(const half2 *) &v[j]);
++                else        xq[(jb * 8 + c) * 8 + w - 1] = v[j];
++            }
++        }
++        __syncwarp();
++#pragma unroll
++        for (int jb = 0; jb < 8; ++jb) {
++            const uint32_t * yw = xq + (jb * 8 + g) * 8;
++            uint32_t vx = 0, vy = 0;
++            if (g < NCOLS) {
++                if (jb & 1) {
++                    const int qp = (q + 3) & 3;
++                    vx = yw[qp]; vy = yw[4 + qp];
++                } else if (q == 0) {
++                    vx = __byte_perm(yw[3], yw[4], 0x5432); vy = __byte_perm(yw[0], yw[7], 0x7610);
++                } else {
++                    vx = __byte_perm(yw[q - 1], yw[q], 0x5432); vy = __byte_perm(yw[q + 3], yw[q + 4], 0x5432);
++                }
++            }
++            bx[jb] = vx; by[jb] = vy;
++            dx0[jb] = 2 * q     < NCOLS ? __half2float(xdh[jb * 8 + 2 * q])     : 0.0f;
++            dx1[jb] = 2 * q + 1 < NCOLS ? __half2float(xdh[jb * 8 + 2 * q + 1]) : 0.0f;
++        }
++        __syncwarp();
++    }
++
++    int parity = 0;
++    for (int grp = blockIdx.x; grp < ngroups; grp += gridDim.x, parity ^= 1) {
++        // stage this round's slice, then start the next round's loads
++#pragma unroll
++        for (int j = 0; j < 5; ++j) {
++            const int ci = lane + 32 * j;
++            if (ci < 136) {
++                const int r = ci / 17, ch = ci - r * 17;
++                *(uint4 *) (ws + r * 68 + ch * 4) = pre[j];
++            }
++        }
++        if (grp + (int) gridDim.x < ngroups) issue(grp + gridDim.x);
++        __syncwarp();
++
++        float acc0 = 0.0f, acc1 = 0.0f;
++        const uint32_t * wr = ws + g * 68;
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            const uint32_t * pw = wr + 17 * p + q;
++            const int l0 = pw[0], l1 = pw[4], l2 = pw[8], l3 = pw[12];
++            const int l4 = wr[17 * p + 16];
++            const int dpk = __byte_perm(wr[17 * p], wr[17 * p + 8], 0x7610); // d_even | d_odd << 16
++            int ea, eb, oa, ob;
++            if (q == 0) { ea = l1; eb = __byte_perm(l0, l2, 0x5432); oa = l3; ob = l4; }
++            else        { ea = l0; eb = l1;                         oa = l2; ob = l3; }
++            int ce0 = 0, ce1 = 0, co0 = 0, co1 = 0;
++            mm8v2_mma(ce0, ce1, ea, bx[2 * p]);     mm8v2_mma(ce0, ce1, eb, by[2 * p]);
++            mm8v2_mma(co0, co1, oa, bx[2 * p + 1]); mm8v2_mma(co0, co1, ob, by[2 * p + 1]);
++            const float dwe = __half2float(__ushort_as_half((unsigned short) (dpk & 0xFFFF)));
++            const float dwo = __half2float(__ushort_as_half((unsigned short) ((unsigned) dpk >> 16)));
++            acc0 += dwe * dx0[2 * p] * (float) ce0 + dwo * dx0[2 * p + 1] * (float) co0;
++            acc1 += dwe * dx1[2 * p] * (float) ce1 + dwo * dx1[2 * p + 1] * (float) co1;
++        }
++        float * pp = part + (size_t) (parity * nwarps + warp) * 64;
++        pp[lane * 2 + 0] = acc0; pp[lane * 2 + 1] = acc1;
++        __syncthreads();
++        // reduce: warp ks==0 of each tile sums the KSL partials
++        if (ks == 0) {
++            const int tile = grp * TR + tr;
++            float s0 = 0.0f, s1 = 0.0f;
++            for (int k2 = 0; k2 < KSL; ++k2) {
++                const float * p2 = part + (size_t) (parity * nwarps + tr * KSL + k2) * 64;
++                s0 += p2[lane * 2 + 0]; s1 += p2[lane * 2 + 1];
++            }
++            const int row = tile * 8 + g;
++            if (tile < ntiles && row < nrows) {
++                if (2 * q     < NCOLS) dst[(size_t) (2 * q)     * stride_dst + row] = s0;
++                if (2 * q + 1 < NCOLS) dst[(size_t) (2 * q + 1) * stride_dst + row] = s1;
++            }
++        }
++        // the next round writes the other parity buffer; warp smem reuse is ordered by the __syncthreads above
++    }
++}
++
++static inline void mm8v2_geometry(int K, int & KSL, int & TR) {
++    KSL = K / 256;
++    TR = MM8V2_MAXWARPS / KSL; if (TR < 1) TR = 1; if (TR > 2) TR = 2;
++}
++static inline size_t mm8v2_smem(int KSL, int TR) { return (size_t) KSL * TR * 8 * 272 + (size_t) 2 * KSL * TR * 64 * 4; }
++
++template <int NCOLS>
++static void mm8v2_launch(const void * W, const void * Y, float * dst, int K, int nrows, int stride_col_y, int stride_dst,
++                         int nsm, cudaStream_t s) {
++    static unsigned attr_mask = 0; // per device
++    int dev = 0; cudaGetDevice(&dev);
++    if (!(attr_mask & (1u << dev))) {
++        cudaFuncSetAttribute(mm8v2_kernel<NCOLS>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
++        attr_mask |= 1u << dev;
++    }
++    int KSL, TR; mm8v2_geometry(K, KSL, TR);
++    const int ngroups = ((nrows + 7) / 8 + TR - 1) / TR;
++    const int grid = ngroups < nsm ? ngroups : nsm;
++    mm8v2_kernel<NCOLS><<<grid, 32 * KSL * TR, mm8v2_smem(KSL, TR), s>>>((const uint8_t *) W, (const uint8_t *) Y, dst, K, nrows,
++                                                                      stride_col_y, stride_dst, KSL, TR);
++}
++
++// GGML_CUDA_NO_MM8=1 disables the path (A/B testing).
++static inline bool ggml_cuda_mm8_enabled() {
++    static const bool en = getenv("GGML_CUDA_NO_MM8") == nullptr;
++    return en;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index d7b2433ea..4fa052a8f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,4 +1,5 @@
+ #include "mmvq.cuh"
++#include "mm8.cuh"
+ #include "qwen35-fused.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+@@ -322,7 +323,8 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_TURING) {
+         switch (type) { // tuned on RTX 2080 Ti: q8_0 m=4096 k=14336, MMQ 141.6us vs MMVQ 184.2us at n=8, tie at n=5
+             case GGML_TYPE_Q8_0:
+-                return ne11 <= 5;
++                // the int8 tensor-core path in mm8.cuh handles 2..8 columns at near weight-streaming speed
++                return ne11 <= (ggml_cuda_mm8_enabled() ? 8 : 5);
+             default:
+                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
+         }
+@@ -1608,6 +1610,29 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    // q8_0 with 2..8 columns on Turing+: int8 tensor-core kernel (mm8.cuh)
++    {
++        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++        static const int mm8_min = getenv("GGML_CUDA_MM8_MIN") ? atoi(getenv("GGML_CUDA_MM8_MIN")) : 6; // mmvq is faster at 2..5 columns
++        const size_t row_bytes = (size_t) s01 * ts_src0;
++        if (ggml_cuda_mm8_enabled() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING &&
++                src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && ncols_dst >= mm8_min && ncols_dst <= 8 &&
++                ne02 == 1 && ne03 == 1 && nchannels_y == 1 && nchannels_dst == 1 && ne00 % 256 == 0 &&
++                row_bytes == (size_t) ne00 / 32 * 34 && row_bytes % 16 == 0 && ((uintptr_t) src0->data) % 16 == 0) {
++            const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++            switch (ncols_dst) {
++                case 2: mm8v2_launch<2>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 3: mm8v2_launch<3>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 4: mm8v2_launch<4>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 5: mm8v2_launch<5>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 6: mm8v2_launch<6>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 7: mm8v2_launch<7>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++                case 8: mm8v2_launch<8>(src0->data, src1_q8_1_ptr, dst_d, ne00, ne01, stride_col_y, stride_col_dst, nsm, stream); break;
++            }
++            return;
++        }
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+-- 
+2.43.0
+

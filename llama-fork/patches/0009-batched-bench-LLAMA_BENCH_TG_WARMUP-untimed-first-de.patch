@@ -1,0 +1,50 @@
+From 141cdd9604e5da0dc2c93ca6241fbd973a5c3826 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 08:56:47 +0000
+Subject: [PATCH 09/36] batched-bench: LLAMA_BENCH_TG_WARMUP untimed first
+ decode step
+
+---
+ tools/batched-bench/batched-bench.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/tools/batched-bench/batched-bench.cpp b/tools/batched-bench/batched-bench.cpp
+index c260425d8..6d8953081 100644
+--- a/tools/batched-bench/batched-bench.cpp
++++ b/tools/batched-bench/batched-bench.cpp
+@@ -174,6 +174,23 @@ int llama_batched_bench(int argc, char ** argv) {
+                     }
+                 }
+ 
++                // LLAMA_BENCH_TG_WARMUP=1: one untimed decode step first (one-time per-prompt work such as
++                // sparse-attention index builds is then attributed to prefill, not to steady-state decode)
++                static const int tg_warm = getenv("LLAMA_BENCH_TG_WARMUP") ? atoi(getenv("LLAMA_BENCH_TG_WARMUP")) : 0;
++                const int tg_off = (!is_tg_separate && tg_warm > 0) ? 1 : 0;
++                if (tg_off) {
++                    const auto t_w0 = ggml_time_us();
++                    batch.clear();
++                    for (int j = 0; j < pl; ++j) {
++                        batch.add(get_token_rand(), pp, j, true);
++                    }
++                    if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
++                        LOG_ERR("%s: llama_decode() failed\n", __func__);
++                        return 1;
++                    }
++                    llama_synchronize(ctx);
++                    LOG("warmup decode step: %.3f s\n", (ggml_time_us() - t_w0) / 1e6);
++                }
+                 const auto t_tg_start = ggml_time_us();
+ 
+                 if (is_tg_separate) {
+@@ -200,7 +217,7 @@ int llama_batched_bench(int argc, char ** argv) {
+                         batch.clear();
+ 
+                         for (int j = 0; j < pl; ++j) {
+-                            batch.add(get_token_rand(), pp + i, j, true);
++                            batch.add(get_token_rand(), pp + tg_off + i, j, true);
+                         }
+ 
+                         if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
+-- 
+2.43.0
+

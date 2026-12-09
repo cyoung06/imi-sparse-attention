@@ -1,0 +1,163 @@
+From 658c3a00bde2edc2db96d8a54386cecb3b168448 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 09:18:49 +0000
+Subject: [PATCH 11/36] sparse decode: lib-shortctx; scale IMI M with context
+ per sequence (constant candidate count)
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu | 17 +++++++++---
+ ggml/src/ggml-cuda/imi-lib.cu    | 46 +++++++++++++++++++-------------
+ 2 files changed, 41 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index df3f450bd..745669f3b 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -185,21 +185,30 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     }
+     st->n_kv = n_kv;
+ 
++    // IMI candidates per M scale with keys per cell (~ctx/65536): LLAMA_IMI_DECODE_M is the M at 128K per sequence and is
++    // scaled to keep the candidate count constant (LLAMA_IMI_M_FIXED=1 disables). Quest's page budget is already absolute.
++    static const bool m_fixed = sp_env("LLAMA_IMI_M_FIXED", 0) != 0;
++    int m_eff = M;
++    if (!m_fixed) {
++        const double sc = 131072.0 / (double) ctx_per_seq;
++        m_eff = (int) (M * sc + 0.5);
++        if (m_eff > 65536) m_eff = 65536;
++    }
+     float scale; memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+     const float * q = (const float *) Q->data;
+     float * out = (float *) dst->data;
+     if (n_seq == 1) {
+         if (mode == SPARSE_IMI) {
+-            if (q8) imi_step_q8(st->ws[0], q, 1, K->data, V->data, mk, n_kv, M, W, U, scale, out, stream);
+-            else    imi_step   (st->ws[0], q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, M, W, U, scale, out, stream);
++            if (q8) imi_step_q8(st->ws[0], q, 1, K->data, V->data, mk, n_kv, m_eff, W, U, scale, out, stream);
++            else    imi_step   (st->ws[0], q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, m_eff, W, U, scale, out, stream);
+         } else {
+             if (q8) quest_step_q8(st->ws[0], q, 1, K->data, V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
+             else    quest_step   (st->ws[0], q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
+         }
+     } else {
+         if (mode == SPARSE_IMI) {
+-            if (q8) imi_step_batch_q8(st->ws_dev, n_seq, q, K->data, V->data, mk, mstride, n_kv, M, W, U, scale, out, stream);
+-            else    imi_step_batch   (st->ws_dev, n_seq, q, (const half *) K->data, (const half *) V->data, mk, mstride, n_kv, M, W, U, scale, out, stream);
++            if (q8) imi_step_batch_q8(st->ws_dev, n_seq, q, K->data, V->data, mk, mstride, n_kv, m_eff, W, U, scale, out, stream);
++            else    imi_step_batch   (st->ws_dev, n_seq, q, (const half *) K->data, (const half *) V->data, mk, mstride, n_kv, m_eff, W, U, scale, out, stream);
+         } else {
+             if (q8) quest_step_batch_q8(st->ws_dev, n_seq, q, K->data, V->data, mk, mstride, n_kv, PAGES, W, U, scale, out, stream);
+             else    quest_step_batch   (st->ws_dev, n_seq, q, (const half *) K->data, (const half *) V->data, mk, mstride, n_kv, PAGES, W, U, scale, out, stream);
+diff --git a/ggml/src/ggml-cuda/imi-lib.cu b/ggml/src/ggml-cuda/imi-lib.cu
+index d373f6876..1f583463d 100644
+--- a/ggml/src/ggml-cuda/imi-lib.cu
++++ b/ggml/src/ggml-cuda/imi-lib.cu
+@@ -22,7 +22,8 @@ constexpr size_t O_CTH = O_CT + al(2 * HD * CB * 4);   // f16 copy of CT for the
+ constexpr size_t O_CN = O_CTH + al(2 * HD * CB * 2);
+ constexpr size_t O_OFF = O_CN + al(2 * CB * 4);
+ constexpr size_t O_CUR = O_OFF + al((NC + 1) * 4);
+-constexpr size_t O_TT = O_CUR + al(NC * 4);
++constexpr size_t O_NE = O_CUR + al(NC * 4);                     // non-empty cell bitmap (65536 bits)
++constexpr size_t O_TT = O_NE + al(NC / 8);
+ constexpr size_t O_PM = O_TT + al(G * 2 * CB * 4);
+ constexpr size_t O_PL = O_PM + al(G * PBF * 4);
+ constexpr size_t O_PACC = O_PL + al(G * PBF * 4);
+@@ -201,7 +202,8 @@ __global__ void __launch_bounds__(1024) scan_kernel(void* ws) {
+   const int tid = threadIdx.x, per = NC / 1024, b0 = tid * per;
+   int loc = 0; for (int x = 0; x < per; ++x) loc += cnt[b0 + x];
+   int tot; int run = block_scan_excl<1024>(loc, sm, tot);
+-  for (int x = 0; x < per; ++x) { const int v = cnt[b0 + x]; off[b0 + x] = run; cnt[b0 + x] = run; run += v; }
++  unsigned* ne = P<unsigned>(ws, O_NE); unsigned wd = 0;
++  for (int x = 0; x < per; ++x) { const int v = cnt[b0 + x]; off[b0 + x] = run; cnt[b0 + x] = run; run += v; if (v) wd |= 1u << (x & 31); if ((x & 31) == 31) { ne[(b0 + x) >> 5] = wd; wd = 0; } }
+   if (tid == 1023) off[NC] = run;
+ }
+ __global__ void fill_kernel(void* ws) {
+@@ -621,7 +623,8 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+       const int per = NC / FT, b0 = tid * per;
+       int loc = 0; for (int x = 0; x < per; ++x) loc += ldi(&cur[b0 + x]);
+       int t2; int run = block_scan_excl<FT>(loc, smi, t2);
+-      for (int x = 0; x < per; ++x) { const int v = ldi(&cur[b0 + x]); off[b0 + x] = run; cur[b0 + x] = run; run += v; }
++      unsigned* ne = P<unsigned>(ws, O_NE); unsigned wd = 0;
++      for (int x = 0; x < per; ++x) { const int v = ldi(&cur[b0 + x]); off[b0 + x] = run; cur[b0 + x] = run; run += v; if (v) wd |= 1u << (x & 31); if ((x & 31) == 31) { ne[(b0 + x) >> 5] = wd; wd = 0; } }
+       if (tid == FT - 1) off[NC] = run;
+     }
+     grid_barrier(st0, NB);
+@@ -660,7 +663,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+       int nq = 0;
+ #pragma unroll
+       for (int k = 0; k < CB / 32; ++k) {
+-        const int j = k * 32 + lane; const bool q = t1i + (c1 ? tts[(g * 2 + 1) * CB + j] : ldf(&TT[(g * 2 + 1) * CB + j])) >= tau;
++        const int j = k * 32 + lane; const bool q = t1i + (c1 ? tts[(g * 2 + 1) * CB + j] : ldf(&TT[(g * 2 + 1) * CB + j])) >= tau && ((ldi(reinterpret_cast<const int*>(P<unsigned>(ws, O_NE)) + i * 8 + k) >> lane) & 1);
+         const unsigned bal = __ballot_sync(0xffffffffu, q);
+         if (q) clist[nq + __popc(bal & ((1u << lane) - 1))] = i * CB + j;
+         nq += __popc(bal);
+@@ -743,14 +746,17 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+     const int per = (nr + NWT - 1) / NWT, r0 = min(nr, gw * per), r1 = min(nr, r0 + per);
+     for (int jb = r0; jb < r1; jb += 32) {
+       const int myrow = jb + lane < r1 ? ldi(&ROW(ws, jb + lane)) : 0, nb_ = min(32, r1 - jb);
+-      for (int jj = 0; jj < nb_; jj += 2) {
+-        const bool hb = jj + 1 < nb_;
++      for (int jj = 0; jj < nb_; jj += 4) {                   // 4 rows in flight
++        const bool hb = jj + 1 < nb_, hc = jj + 2 < nb_, hd = jj + 3 < nb_;
+         const int ra = __shfl_sync(0xffffffffu, myrow, jj), rb = __shfl_sync(0xffffffffu, myrow, hb ? jj + 1 : jj);
+-        float ka[8], kb[8], va[8], vb[8];
+-        K.oct(ra, lane, ka); K.oct(rb, lane, kb); V.oct(ra, lane, va); V.oct(rb, lane, vb);
+-        const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]);
+-        if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; }
++        const int rc = __shfl_sync(0xffffffffu, myrow, hc ? jj + 2 : jj), rd = __shfl_sync(0xffffffffu, myrow, hd ? jj + 3 : jj);
++        float ka[8], kb[8], va[8], vb[8], kc[8], kd[8], vc[8], vd[8];
++        K.oct(ra, lane, ka); K.oct(rb, lane, kb); K.oct(rc, lane, kc); K.oct(rd, lane, kd);
++        V.oct(ra, lane, va); V.oct(rb, lane, vb); V.oct(rc, lane, vc); V.oct(rd, lane, vd);
++        const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]), mc = __half2float(mask[rc]), md = __half2float(mask[rd]);
++        if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; if (hc) B[rc >> 5].bits = 0u; if (hd) B[rd >> 5].bits = 0u; }
+         row_update2(qsm, lane, ka, va, ma, kb, vb, hb ? mb : -INFINITY, m, l, acc);
++        if (hc) row_update2(qsm, lane, kc, vc, mc, kd, vd, hd ? md : -INFINITY, m, l, acc);
+       }
+     }
+     for (int half = 4; half >= 1; half >>= 1) {
+@@ -957,7 +963,8 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_single_kernel(void* w
+       const int per = NC / FT, b0 = tid * per;
+       int loc = 0; for (int x = 0; x < per; ++x) loc += ldi(&cur[b0 + x]);
+       int t2; int run = block_scan_excl<FT>(loc, smi, t2);
+-      for (int x = 0; x < per; ++x) { const int v = ldi(&cur[b0 + x]); off[b0 + x] = run; cur[b0 + x] = run; run += v; }
++      unsigned* ne = P<unsigned>(ws, O_NE); unsigned wd = 0;
++      for (int x = 0; x < per; ++x) { const int v = ldi(&cur[b0 + x]); off[b0 + x] = run; cur[b0 + x] = run; run += v; if (v) wd |= 1u << (x & 31); if ((x & 31) == 31) { ne[(b0 + x) >> 5] = wd; wd = 0; } }
+       if (tid == FT - 1) off[NC] = run;
+     }
+     grid_barrier(st, NB);
+@@ -996,7 +1003,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_single_kernel(void* w
+         int nq = 0;
+ #pragma unroll
+         for (int k = 0; k < CB / 32; ++k) {                   // collect qualifying j (all 256 at once)
+-          const int j = k * 32 + lane; const bool q = t1i + tts[(g * 2 + 1) * CB + j] >= tau;
++          const int j = k * 32 + lane; const bool q = t1i + tts[(g * 2 + 1) * CB + j] >= tau && ((ldi(reinterpret_cast<const int*>(P<unsigned>(ws, O_NE)) + i * 8 + k) >> lane) & 1);
+           const unsigned bal = __ballot_sync(0xffffffffu, q);
+           if (q) clist[nq + __popc(bal & ((1u << lane) - 1))] = i * CB + j;
+           nq += __popc(bal);
+@@ -1073,14 +1080,17 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_single_kernel(void* w
+     Blk* B = B_(ws);
+     for (int jb = r0; jb < r1; jb += 32) {
+       const int myrow = jb + lane < r1 ? ldi(&ROW(ws, jb + lane)) : 0, nb_ = min(32, r1 - jb);
+-      for (int jj = 0; jj < nb_; jj += 2) {
+-        const bool hb = jj + 1 < nb_;
++      for (int jj = 0; jj < nb_; jj += 4) {                   // 4 rows in flight
++        const bool hb = jj + 1 < nb_, hc = jj + 2 < nb_, hd = jj + 3 < nb_;
+         const int ra = __shfl_sync(0xffffffffu, myrow, jj), rb = __shfl_sync(0xffffffffu, myrow, hb ? jj + 1 : jj);
+-        float ka[8], kb[8], va[8], vb[8];
+-        K.oct(ra, lane, ka); K.oct(rb, lane, kb); V.oct(ra, lane, va); V.oct(rb, lane, vb);
+-        const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]);
+-        if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; }
++        const int rc = __shfl_sync(0xffffffffu, myrow, hc ? jj + 2 : jj), rd = __shfl_sync(0xffffffffu, myrow, hd ? jj + 3 : jj);
++        float ka[8], kb[8], va[8], vb[8], kc[8], kd[8], vc[8], vd[8];
++        K.oct(ra, lane, ka); K.oct(rb, lane, kb); K.oct(rc, lane, kc); K.oct(rd, lane, kd);
++        V.oct(ra, lane, va); V.oct(rb, lane, vb); V.oct(rc, lane, vc); V.oct(rd, lane, vd);
++        const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]), mc = __half2float(mask[rc]), md = __half2float(mask[rd]);
++        if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; if (hc) B[rc >> 5].bits = 0u; if (hd) B[rd >> 5].bits = 0u; }
+         row_update2(qsm, lane, ka, va, ma, kb, vb, hb ? mb : -INFINITY, m, l, acc);
++        if (hc) row_update2(qsm, lane, kc, vc, mc, kd, vd, hd ? md : -INFINITY, m, l, acc);
+       }
+     }
+     if (b == 0 && tid == 0) st->sub[2] = gtime();
+-- 
+2.43.0
+

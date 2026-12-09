@@ -1,0 +1,389 @@
+From cff1053f734d513bd07b4a35d1f855a1019ef953 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Fri, 20 Nov 2026 21:39:54 +0000
+Subject: [PATCH 31/36] two-host pipeline: cross-step overlap in llama-server
+ (llama_pp_presubmit/llama_pp_active; batch-level rows matched by seq/pos with
+ lazy FIFO receive; pure-generation steps split into two views above
+ LLAMA_PP_OVERLAP_MIN=48; cancelled presubmitted slots cleared on both hosts).
+ 128 slots: 408 -> 613 tok/s end to end
+
+---
+ include/llama.h                 |   7 +++
+ src/llama-context.cpp           |  28 ++++++++-
+ src/llama-pp-remote.cpp         | 106 ++++++++++++++++++++++++++++++++
+ src/llama-pp-remote.h           |  24 +++++++-
+ tools/server/server-context.cpp |  55 +++++++++++++++++
+ 5 files changed, 217 insertions(+), 3 deletions(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index 7122143e5..cab4b83b3 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -770,6 +770,13 @@ extern "C" {
+ 
+     // Clear the memory contents
+     // If data == true, the data buffers will also be cleared together with the metadata
++    // cross-host pipeline (LLAMA_PP_REMOTE): true if this context's first layers run on a remote stage-0 host
++    LLAMA_API bool llama_pp_active(const struct llama_context * ctx);
++    // queue the next decode's tokens (one per sequence) on the stage-0 host now, so it works while this host is busy;
++    // the matching entries of the next llama_decode take the presubmitted results
++    LLAMA_API bool llama_pp_presubmit(struct llama_context * ctx, const llama_token * tokens, const llama_pos * pos,
++                                      const llama_seq_id * seq_ids, int32_t n);
++
+     LLAMA_API void llama_memory_clear(
+             llama_memory_t mem,
+                       bool data);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bb8505ace..ec9cef959 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2345,17 +2345,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    std::vector<float> pp_batch_rows; // cross-host pipeline: residual rows of the whole batch, fetched on first use
+     do {
+         const auto & ubatch_in = mctx->get_ubatch();
+ 
+-        // cross-host pipeline: the first layers run remotely; their residual stream replaces the token embeddings
++        // cross-host pipeline: the first layers run remotely; their residual stream replaces the token embeddings.
++        // Rows for the whole batch are fetched once (taking presubmitted ones), then gathered per ubatch.
+         llama_ubatch ubatch_pp;
+         static thread_local std::vector<float> pp_embd;
+         const llama_ubatch * ubatch_ptr = &ubatch_in;
+         if (auto * pr = llama_pp_remote::get(); pr && ubatch_in.token && !ubatch_in.is_mixed() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+             pr->attach(this, memory.get());
+             if (pr->is_ctx(this)) {
+-                pr->embd(ubatch_in, (int32_t) model.hparams.n_embd, pp_embd);
++                const int32_t ne = (int32_t) model.hparams.n_embd;
++                if (pp_batch_rows.empty()) {
++                    const auto & bb = balloc->get_batch();
++                    pr->batch_rows(bb.token, bb.pos, bb.n_seq_id, bb.seq_id, bb.n_tokens, ne, pp_batch_rows);
++                }
++                const auto & bidx = ubatch_in.data->batch_idxs;
++                pp_embd.resize((size_t) ubatch_in.n_tokens * ne);
++                for (uint32_t i = 0; i < ubatch_in.n_tokens; ++i) {
++                    memcpy(pp_embd.data() + (size_t) i * ne, pp_batch_rows.data() + (size_t) bidx[i] * ne, ne * sizeof(float));
++                }
+                 ubatch_pp = ubatch_in;
+                 ubatch_pp.token = nullptr;
+                 ubatch_pp.embd  = pp_embd.data();
+@@ -4893,6 +4904,19 @@ int32_t llama_set_adapter_cvec(
+ // memory
+ //
+ 
++bool llama_pp_presubmit(llama_context * ctx, const llama_token * tokens, const llama_pos * pos, const llama_seq_id * seq_ids, int32_t n) {
++    auto * pr = llama_pp_remote::get();
++    if (!pr || !pr->is_ctx(ctx)) {
++        return false;
++    }
++    return pr->presubmit(tokens, pos, seq_ids, n, (int32_t) llama_model_n_embd(&ctx->get_model()));
++}
++
++bool llama_pp_active(const llama_context * ctx) {
++    auto * pr = llama_pp_remote::get();
++    return pr && pr->is_ctx(ctx);
++}
++
+ void llama_memory_clear(llama_memory_t mem, bool data) {
+     if (!mem) {
+         return;
+diff --git a/src/llama-pp-remote.cpp b/src/llama-pp-remote.cpp
+index de1e80c74..cd9de928f 100644
+--- a/src/llama-pp-remote.cpp
++++ b/src/llama-pp-remote.cpp
+@@ -90,14 +90,119 @@ void llama_pp_remote::xrecv(void * p, size_t n) {
+ }
+ 
+ int32_t llama_pp_remote::call(const int32_t hdr[6], const void * payload, size_t n) {
++    drain_locked(n_embd_);
+     xsend(hdr, 6 * sizeof(int32_t));
+     if (n) xsend(payload, n);
+     int32_t r; xrecv(&r, sizeof(r));
+     return r;
+ }
+ 
++void llama_pp_remote::recv_rows(pending & p, int32_t n_embd) {
++    const size_t n = p.keys.size();
++    int32_t r; xrecv(&r, sizeof(r));
++    if (r != 0) throw std::runtime_error("llama_pp_remote: stage 0 decode failed (presubmitted)");
++    p.rows.resize(n * n_embd);
++    if (f32_) {
++        xrecv(p.rows.data(), p.rows.size() * sizeof(float));
++    } else {
++        h16_.resize(p.rows.size());
++        xrecv(h16_.data(), h16_.size() * sizeof(uint16_t));
++        for (size_t i = 0; i < p.rows.size(); ++i) p.rows[i] = ggml_fp16_to_fp32(h16_[i]);
++    }
++    p.received = true;
++}
++
++void llama_pp_remote::drain_locked(int32_t n_embd) {
++    for (auto & p : queue_) {
++        if (!p.received) recv_rows(p, n_embd);
++    }
++}
++
++bool llama_pp_remote::presubmit(const llama_token * tok, const llama_pos * pos, const llama_seq_id * seq, int32_t n, int32_t n_embd) {
++    if (n <= 0) return false;
++    std::lock_guard<std::mutex> lock(mtx_);
++    n_embd_ = n_embd;
++    pending p;
++    p.keys.resize(n); p.tok.assign(tok, tok + n); p.used.assign(n, 0);
++    buf_.resize((size_t) 4 * n * sizeof(int32_t));
++    int32_t * w = (int32_t *) buf_.data();
++    for (int32_t i = 0; i < n; ++i) {
++        w[i] = tok[i]; w[n + i] = pos[i]; w[2 * n + i] = 1; w[3 * n + i] = seq[i];
++        p.keys[i] = ((int64_t) seq[i] << 32) | (uint32_t) pos[i];
++    }
++    const int32_t hdr[6] = { OP_EMBD, n, n, n_embd, f32_ ? 1 : 0, 0 };
++    xsend(hdr, sizeof(hdr));
++    xsend(buf_.data(), buf_.size());
++    queue_.push_back(std::move(p));
++    return true;
++}
++
++void llama_pp_remote::batch_rows(const llama_token * tok, const llama_pos * pos, const int32_t * n_seq_id, llama_seq_id ** seq_id,
++                                 int32_t n, int32_t n_embd, std::vector<float> & out) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    n_embd_ = n_embd;
++    out.resize((size_t) n * n_embd);
++    std::vector<int32_t> missing;
++    // take rows from presubmitted messages, receiving them lazily in FIFO order
++    size_t qi = 0;
++    for (int32_t i = 0; i < n; ++i) {
++        const int64_t key = ((int64_t) seq_id[i][0] << 32) | (uint32_t) pos[i];
++        bool found = false;
++        if (n_seq_id[i] == 1) {
++            for (size_t q = 0; q < queue_.size() && !found; ++q) {
++                auto & p = queue_[q];
++                for (size_t r = 0; r < p.keys.size(); ++r) {
++                    if (p.used[r] || p.keys[r] != key) continue;
++                    // receive every earlier message too (replies arrive in order)
++                    for (; qi <= q; ++qi) if (!queue_[qi].received) recv_rows(queue_[qi], n_embd);
++                    if (p.tok[r] != tok[i]) {
++                        LLAMA_LOG_ERROR("%s: presubmitted token mismatch seq %d pos %d (%d vs %d)\n", __func__, seq_id[i][0], pos[i], p.tok[r], tok[i]);
++                    }
++                    memcpy(out.data() + (size_t) i * n_embd, p.rows.data() + r * n_embd, n_embd * sizeof(float));
++                    p.used[r] = 1;
++                    found = true;
++                    break;
++                }
++            }
++        }
++        if (!found) missing.push_back(i);
++    }
++    if (!missing.empty()) {
++        // synchronous request for the rest; earlier replies must be consumed first
++        drain_locked(n_embd);
++        const int32_t m = (int32_t) missing.size();
++        int32_t n_sid = 0;
++        for (int32_t i : missing) n_sid += n_seq_id[i];
++        buf_.resize((size_t) (3 * m + n_sid) * sizeof(int32_t));
++        int32_t * w = (int32_t *) buf_.data();
++        for (int32_t k = 0; k < m; ++k) { w[k] = tok[missing[k]]; w[m + k] = pos[missing[k]]; w[2 * m + k] = n_seq_id[missing[k]]; }
++        int32_t o = 3 * m;
++        for (int32_t k = 0; k < m; ++k) for (int32_t s2 = 0; s2 < n_seq_id[missing[k]]; ++s2) w[o++] = seq_id[missing[k]][s2];
++        const int32_t hdr[6] = { OP_EMBD, m, n_sid, n_embd, f32_ ? 1 : 0, 0 };
++        xsend(hdr, sizeof(hdr));
++        xsend(buf_.data(), buf_.size());
++        pending tmp; tmp.keys.resize(m);
++        recv_rows(tmp, n_embd);
++        for (int32_t k = 0; k < m; ++k) memcpy(out.data() + (size_t) missing[k] * n_embd, tmp.rows.data() + (size_t) k * n_embd, n_embd * sizeof(float));
++    }
++    // retire fully used messages; drop stale ones (e.g. a cancelled slot) after a few decodes
++    std::vector<pending> keep;
++    for (auto & p : queue_) {
++        bool all = true;
++        for (auto u : p.used) all &= u != 0;
++        if (all) continue;
++        if (p.received && ++p.age > 4) {
++            LLAMA_LOG_WARN("%s: dropping presubmitted rows that were never decoded\n", __func__);
++            continue;
++        }
++        keep.push_back(std::move(p));
++    }
++    queue_.swap(keep);
++}
++
+ void llama_pp_remote::embd(const llama_ubatch & ub, int32_t n_embd, std::vector<float> & out) {
+     std::lock_guard<std::mutex> lock(mtx_);
++    drain_locked(n_embd);
+     const int32_t n = (int32_t) ub.n_tokens;
+     int32_t n_sid = 0;
+     for (int32_t i = 0; i < n; ++i) n_sid += ub.n_seq_id[i];
+@@ -150,6 +255,7 @@ void llama_pp_remote::seq_div(llama_seq_id seq, llama_pos p0, llama_pos p1, int
+ }
+ uint64_t llama_pp_remote::state_save(llama_seq_id seq, uint32_t flags) {
+     std::lock_guard<std::mutex> lock(mtx_);
++    drain_locked(n_embd_);
+     const int32_t h[6] = { OP_STATE_SAVE, seq, (int32_t) flags, 0, 0, 0 };
+     xsend(h, sizeof(h));
+     uint64_t id; xrecv(&id, sizeof(id));
+diff --git a/src/llama-pp-remote.h b/src/llama-pp-remote.h
+index ef2854217..56bd56f90 100644
+--- a/src/llama-pp-remote.h
++++ b/src/llama-pp-remote.h
+@@ -20,9 +20,18 @@ struct llama_pp_remote {
+     bool is_ctx(const llama_context * ctx) const { return ctx_ && ctx == ctx_; }
+     bool is_mem(const void * mem) const { return mem_ && mem == (const void *) mem_; }
+ 
+-    // residual rows [n_embd, n_tokens] for a token ubatch
++    // residual rows [n_embd, n_tokens] for a token ubatch (synchronous)
+     void embd(const llama_ubatch & ub, int32_t n_embd, std::vector<float> & out);
+ 
++    // across-step overlap: queue tokens for the next decode now (asynchronous); the stage-0 host starts on them
++    // while this host is still busy with other work
++    bool presubmit(const llama_token * tok, const llama_pos * pos, const llama_seq_id * seq, int32_t n, int32_t n_embd);
++
++    // residual rows for a whole decode batch (batch order); entries found in presubmitted messages are taken from
++    // there, the rest are requested synchronously
++    void batch_rows(const llama_token * tok, const llama_pos * pos, const int32_t * n_seq_id, llama_seq_id ** seq_id,
++                    int32_t n, int32_t n_embd, std::vector<float> & out);
++
+     void     clear(bool data);
+     bool     seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1);
+     void     seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1);
+@@ -48,4 +57,17 @@ private:
+     std::mutex mtx_;
+     std::vector<uint8_t> buf_;
+     std::vector<uint16_t> h16_;
++
++    struct pending {
++        std::vector<int64_t> keys;     // (seq << 32) | pos per row
++        std::vector<llama_token> tok;
++        std::vector<float> rows;       // filled once received
++        std::vector<uint8_t> used;
++        bool received = false;
++        int  age = 0;
++    };
++    std::vector<pending> queue_;
++    void recv_rows(pending & p, int32_t n_embd);
++    void drain_locked(int32_t n_embd);
++    int32_t n_embd_ = 0;
+ };
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b4b0f6fe5..0bec3a42a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -316,6 +316,7 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+     llama_token pre_sampled = LLAMA_TOKEN_NULL; // token sampled in the parallel pre-pass of post_decode
++    bool pp_presub = false; // cross-host pipeline: the next token was already presubmitted to the stage-0 host
+ 
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+@@ -604,6 +605,7 @@ struct server_slot {
+ 
+     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
+     void handle_last_sampled_token(server_batch & batch) {
++        pp_presub = false;
+         bool add_ok = true;
+         // the audio stream has no token before the first step, track the position with a dummy token
+         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
+@@ -662,6 +664,12 @@ struct server_slot {
+         if (is_processing()) {
+             GGML_ASSERT(task);
+ 
++            if (pp_presub) {
++                // the stage-0 host already consumed the presubmitted token; drop the sequence on both hosts
++                pp_presub = false;
++                prompt_clear();
++            }
++
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+             t_last_used = ggml_time_us();
+@@ -3495,6 +3503,8 @@ private:
+         return false;
+     }
+ 
++    int32_t pp_n_gen = 0; // cross-host pipeline: generating entries at the start of the current batch
++
+     void update_slots() {
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+@@ -3587,6 +3597,13 @@ private:
+ 
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
++        // cross-host pipeline: decode a pure generation step as two views, so the slots of one view can presubmit
++        // their next token to the stage-0 host while this host computes the other view
++        static const int32_t pp_overlap_min = getenv("LLAMA_PP_OVERLAP_MIN") ? atoi(getenv("LLAMA_PP_OVERLAP_MIN")) : 48;
++        // small steps are weight-read bound: two half-size views would cost each host almost twice as much
++        if (!spec && llama_pp_active(ctx_tgt) && pp_n_gen == batch.size() && batch.size() >= std::max(2, pp_overlap_min)) {
++            n_batch = (batch.size() + 1) / 2;
++        }
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+             try {
+@@ -3794,6 +3811,8 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        pp_n_gen = 0;
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -3812,6 +3831,7 @@ private:
+             }
+ 
+             generating.push_back(&slot);
++            pp_n_gen++;
+ 
+             if (spec) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+@@ -4749,6 +4769,16 @@ private:
+                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+         };
+ 
++        // cross-host pipeline: generating slots sampled in this view (candidates for presubmitting their next token)
++        std::vector<server_slot *> pp_view;
++        if (!spec && llama_pp_active(ctx_tgt)) {
++            for (auto & slot : slots) {
++                if (slot.state == SLOT_STATE_GENERATING && is_inside_view(slot.i_batch)) {
++                    pp_view.push_back(&slot);
++                }
++            }
++        }
++
+         // sampling over a large vocab (248K for Qwen3.5) costs ~0.5 ms per slot on the CPU; with many
+         // generating slots this serialized loop dominated the step. Sample plain generating slots in
+         // parallel first (each slot owns its sampler; logits are read-only once synchronized).
+@@ -4883,6 +4913,31 @@ private:
+             slot.print_timings_tg();
+         });
+ 
++        // cross-host pipeline: presubmit the next token of every slot of this view that keeps generating, so the
++        // stage-0 host computes it while this host decodes the next view
++        if (!pp_view.empty()) {
++            std::vector<llama_token>  pt;
++            std::vector<llama_pos>    pp;
++            std::vector<llama_seq_id> ps;
++            for (auto * sl : pp_view) {
++                if (sl->state != SLOT_STATE_GENERATING || !sl->task || !sl->inp_embd.empty() || sl->audio_stream ||
++                        sl->task->type == SERVER_TASK_TYPE_TTS || sl->task->type == SERVER_TASK_TYPE_REALTIME) {
++                    continue;
++                }
++                const llama_pos pn = sl->prompt.tokens.pos_next();
++                if (pn + 2 >= sl->n_ctx) {
++                    continue; // a context shift may move the positions
++                }
++                pt.push_back(sl->sampled);
++                pp.push_back(pn);
++                ps.push_back(sl->id);
++                sl->pp_presub = true;
++            }
++            if (!pt.empty()) {
++                llama_pp_presubmit(ctx_tgt, pt.data(), pp.data(), ps.data(), (int32_t) pt.size());
++            }
++        }
++
+         // speculative decoding - main model sample and accept
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+-- 
+2.43.0
+

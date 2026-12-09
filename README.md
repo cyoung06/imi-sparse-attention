@@ -1,0 +1,151 @@
+# Partial Research Report: Training-Free, Sublinear-Time Sparse Decode Attention with Inverted Multi-Index (IMI)
+
+*Status: Partial start-to-end report (preliminary low-$n$ task sweeps; high-$n$ low-variance sweeps and full 100%-attention model grid in progress).*  
+*Evaluation Hardware: 4× NVIDIA RTX 3090 (24 GB × 4 = 96 GB VRAM, 936 GB/s per GPU, `sm_86`), AMD Threadripper PRO 3995WX (64c/128t), CUDA 12.8.*  
+*Engine: Custom `llama.cpp` (`imi-decode` branch) with unified persistent CUDA kernels for **IMI**, **Quest**, and **IVF**, compared against `llama.cpp` FlashAttention (f16 KV).*
+
+---
+
+## 1. Problem Statement: Why Decode Attention Is Expensive
+
+Autoregressive LLM decode is memory-bandwidth bound. Every decode step reads two things from GPU VRAM:
+1. **Model weights** — read **once per step** ($O(1)$ in context length $N$ and batch size $B$).
+2. **KV cache** — read **per sequence per token**, scaling as **$O(B \cdot N)$** in both memory bandwidth and VRAM capacity.
+
+### Quantitative Evidence on 4× RTX 3090
+Even on a **conservative hybrid architecture** (`Qwen3.8-27B`, where 48 of 64 layers are linear Gated DeltaNet and **only 16/64 layers hold KV**), dense KV reads rapidly become a major decode bottleneck as $N$ or $B$ grows:
+
+- **Single-sequence context growth (`B = 1`, `32K → 256K`):** Dense decode slows from **15.27 ms/tok** (`65.49 tok/s`) to **20.33 ms/tok** (`49.19 tok/s`) — KV growth alone adds **+5.06 ms/tok (~25% of total step time)** even when 75% of layers have no KV cache.
+- **Batched long context (`128K × 4`, 524K total KV):** Weight reads are amortized across 4 sequences while KV reads quadruple (8.4 GB/GPU vs. 6.8 GB/GPU weights). Replacing dense FlashAttention with IMI yields **+30.1% end-to-end decode throughput** (`127.67 → 166.16 tok/s`), proving KV attention is already a dominant share of batched decode time even on a 1/4-attention hybrid.
+- **Standard all-attention models (`Qwen2.5-14B-Instruct-1M`, 48/48 full-attention layers):** Every layer holds KV (~49 KB/token/GPU on TP4 vs. 16 KB/token/GPU on Qwen3.8-27B, while weights are half as large at 3.65 GB/GPU), so KV reads overtake weight reads even at **`B = 1, 128K`** *(4× 3090 measurements in progress)*.
+
+### Why Existing Sparse Attention Selectors Still Struggle
+Oracle experiments show only **~1,000 keys per query** are required at 128K with zero perplexity loss, meaning attention *can* be made independent of $N$. Before settling on IMI, we evaluated the major alternative families:
+
+| Family / Approach | Examples | Finding |
+|---|---|---|
+| **Permanent token eviction** | H2O, SnapKV, StreamingLLM | Unsafe: **12–26%** of "dead" keys (unselected for 64 steps) resurrect within the next 64 steps. |
+| **Low-rank K/V** | ShadowKV, Loki, Palu | Keys require rank ~64–96 (of 192 non-RoPE dims) for ≥0.95 recall; values are not low-rank. |
+| **RT-core ANN / Bound filtering** | OptiX 3-D projections, JUNO LUT, RT-HiSS | 2–3D projections lose ~40–50% recall; Cauchy–Schwarz bound passes 99–100% of keys at $r \le 32$. |
+| **GPU graph ANN** | CAGRA, PARS | High recall per candidate, but ~1–1.6 ms/head (~6× slower than dense FA). |
+| **Query-anchored index** | CSAttention, CTkvr, Clustered Attention | Works (+0.25% PPL at ~9–23K keys), but already published; kept as prior art. |
+| **Natively trained sparse** | NSA, DeepSeek V4 (CSA/HCA), MiniMax MSA2, AttnEx | Strong, but requires pretraining a dedicated learned indexer from scratch. |
+| **Training-free $O(N)$ GPU selectors** | **Quest**, **IVF** (AttentionIndex-style), PQCache | Preserve all keys, but selection cost grows **$O(N)$** (the indexer bottleneck highlighted by **SPIN, Oct 2026** and **The Sparse Frontier, ACL Findings 2026**); Quest also carries ~6× larger GPU index metadata (~19 MB vs. ~3 MB per seq/layer at 270K). |
+
+---
+
+## 2. Method: Inverted Multi-Index (IMI) for $O(1)$-in-$N$ Key Selection
+
+![Attention Sparsity Patterns](figures/attention_patterns.png)
+
+*Figure 1: $N \times N$ attention pattern comparison ([attention_patterns.png](figures/attention_patterns.png)). Prefill (top) is identical dense causal attention across all methods. At decode (bottom), Quest selects coarse contiguous 16-token page blocks via an $O(N)$ scan, whereas **IMI** selects fine-grained token-level keys from top-$M$ Cartesian cells in $O(1)$ time + local window $W$.*
+
+1. **Index structure (training-free, on raw keys):** Split each key vector ($d = 256$ or $d = 128$) into two halves ($d/2$ each) and train 256 k-means centroids per half on the GPU → **65,536 Cartesian cells**, stored as untruncated CSR posting lists.
+2. **$O(1)$-in-$N$ per-step selection:**
+   - Compute $q_1 \cdot C_1$ and $q_2 \cdot C_2$ (512 dot products — **constant in $N$**).
+   - Sort $t_2$ in shared memory and run a 24-step binary search over $t_1[i] + t_2[j]$ to select the top-$M$ Cartesian cells per query head ($M = 1{,}730$ at 128K).
+   - Union posting lists across the GQA query group + the local recent window ($W = 1{,}024$), then compute exact online-softmax attention over the selected rows.
+3. **Fair, unified kernel implementation:** **IMI**, **Quest** (`f16` page center/half-width + 2-pass 2,048-bin radix select), and **IVF** (`f16` centroids + size-weighted 2-pass radix select) all run inside the **same single-launch persistent CUDA kernel architecture** (`grid_barrier`, vectorized loads, GQA-unioned bitmap, CUDA-graph safe). Numerical exactness against `llama.cpp` FlashAttention when attending all keys is verified to `rel_l2 = 1.8e-4` for both `d = 256` and `d = 128` (`H_kv = 1..8`, `G ∈ {4, 5, 6, 8}`).
+
+---
+
+## 3. Quality Validation (Beyond Standard Perplexity)
+
+Following *"What is Wrong with Perplexity for Long-context Language Modeling?"* (**ICLR 2025**), standard PPL dilutes long-range errors across the ~92–99% of local tokens that every method gets from the window $W = 1{,}024$. We therefore evaluate **LongPPL** (perplexity strictly on high-LSD long-range key tokens, 4,096 decode tokens per run, exact FP32 softmax) alongside long-context reasoning/retrieval tasks.
+
+### 3.1 High-Sample LongPPL (4,096 decode tokens, `Qwen3.8-27B`)
+
+#### A. Code Domain @ 128K (`llama.cpp` C++/CUDA source; 63 key tokens at `LSD > 1.0`)
+| Variant | Std PPL (4K tok) | vs. Dense | **LongPPL (`LSD>1.0`)** | **vs. Dense** | **Key dNLL** |
+|---|---:|---:|---:|---:|---:|
+| **`dense_long`** | 1.7473 | +0.00% | **2.9628** | +0.00% | +0.0000 |
+| **`dense_short` ($W=1024$)** | 1.8336 | +4.94% | 34.6379 | +1069.10% | +2.4588 |
+| **`imi-m1730`** | **1.7454** | **−0.11%** | **2.9633** | **+0.02%** | **+0.0002** |
+| **`quest-512`** | 1.7431 | −0.24% | 2.9356 | −0.92% | −0.0092 |
+| **`ivf-128`** | 1.7456 | −0.10% | 2.9773 | +0.49% | +0.0049 |
+
+#### B. Prose Domain @ 256K (*War and Peace*; 115 key tokens at `LSD > 1.0`)
+| Variant | Std PPL (4K tok) | vs. Dense | **LongPPL (`LSD>1.0`)** | **vs. Dense** | **Key dNLL** |
+|---|---:|---:|---:|---:|---:|
+| **`dense_long`** | 7.0548 | +0.00% | **3.1500** | +0.00% | +0.0000 |
+| **`dense_short` ($W=1024$)** | 7.8296 | +10.98% | 25.9029 | +722.31% | +2.1069 |
+| **`imi-m1730`** | 7.0763 | +0.30% | **3.2433** | +2.96% | **+0.0292** |
+| **`quest-512`** | 7.0763 | +0.30% | 3.2317 | +2.59% | +0.0256 |
+| **`ivf-128`** | **7.0331** | **−0.31%** | **3.0758** | **−2.36%** | **−0.0238** |
+
+#### C. Budget Sensitivity — Prose @ 128K (1,024 tokens, `imi-m1730` vs. `imi-m870`)
+| Variant | Std PPL (1K tok) | LongPPL (`LSD>0.5`, 83 tok) | vs. Dense | LongPPL (`LSD>1.0`, 36 tok) | vs. Dense |
+|---|---:|---:|---:|---:|---:|
+| **`dense_long`** | 7.9970 | **3.7192** | +0.00% | **2.7525** | +0.00% |
+| **`dense_short` ($W=1024$)** | 9.1455 | 13.8732 | +273.02% | 21.7359 | +689.67% |
+| **`imi-m1730`** | **7.9951** | **3.7297** | **+0.28%** | 2.8046 | +1.89% |
+| **`imi-m870`** | 8.0315 | 3.8180 | +2.66% | 2.8415 | +3.23% |
+| **`quest-512`** | 8.0365 | 3.7478 | +0.77% | **2.7379** | **−0.53%** |
+| **`ivf-128`** | 8.0118 | **3.7029** | **−0.44%** | 2.7773 | +0.90% |
+
+- **Interpretation:** On spiky C++/CUDA code at 128K, **`imi-m1730` recovers 99.99%** of the 2.46-nat long-context gain (`+0.02%` LongPPL, beating `ivf-128`). On prose at 256K, **`imi-m1730` recovers 98.6%** of the 2.11-nat gain (`+0.029` nats), matching `quest-512` (`+0.026` nats). Halving the IMI budget (`M=1730 → 870`) exposes a clear quality knee in LongPPL (`+0.28% → +2.66%` at `LSD > 0.5`), confirming `M = 1,730` as the operating point.
+
+### 3.2 Downstream Long-Context Tasks @ 64K *(Preliminary Low-$n$ Sanity Pass — High-$n$ Pending)*
+
+#### A. RULER @ 64K (COLM 2024; 2 samples/task, 6 tasks)
+| Variant | `cwe` | `niah_mk` | `niah_mq` | `niah_mv` | `niah_s` | `vt` | **AVG** | **vs. Dense** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`dense`** | 95.0% | 100.0% | 100.0% | 100.0% | 100.0% | 90.0% | **97.50%** | +0.00% |
+| **`imi-m1730`** | **95.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.17%** | **+1.67%** |
+| **`quest-512`** | 85.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | **97.50%** | +0.00% |
+| **`ivf-128`** | **95.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.17%** | **+1.67%** |
+
+#### B. NoLiMa / BABILong / HELMET-QA @ 64K (3 samples/task)
+| Variant | `nolima` (ICML '25) | `babilong` (NeurIPS '24) | `helmet_qa` (ICLR '25) | **AVG** | **vs. Dense** |
+|---|---:|---:|---:|---:|---:|
+| **`dense`** | 100.00% | 66.67% | 75.00% | **80.56%** | +0.00% |
+| **`imi-m1730`** | **100.00%** | **66.67%** | **75.00%** | **80.56%** | **+0.00%** |
+| **`quest-512`** | 100.00% | 33.33% | 75.00% | 69.44% | −11.11% |
+| **`ivf-128`** | **100.00%** | **66.67%** | **75.00%** | **80.56%** | **+0.00%** |
+
+- *Note: These task passes used $n = 2\text{--}3$/task to verify behavior quickly (`helmet_qa` capped at 75% across all variants including Dense due to `max_tokens=80` truncation); final paper tables will report high-$n$ low-variance runs at 64K and 128K.*
+
+---
+
+## 4. GPU-Resident Speed & Scaling on 4× RTX 3090
+
+All runs use real text (`long_doc.txt`), steady-state decode (`LLAMA_BENCH_TG_WARMUP=1`), and identical dense prefill across methods.
+
+### 4.1 Single-Sequence Context Scaling (`Qwen3.8-27B`, `B = 1`, `-ntg 256`)
+Prefill speed (identical for all methods): `1,169 / 1,124 / 1,039 / 898 tok/s` at `32K / 64K / 128K / 256K`.
+
+| Context (`B=1`) | `dense` (tok/s · ms) | `imi-m1730` | `quest-512` | `ivf-128` | **IMI vs. Dense / Quest / IVF** |
+|---|---:|---:|---:|---:|---|
+| **32K** | 65.49 · 15.27 ms | 64.54 · 15.49 ms | 64.52 · 15.50 ms | 64.60 · 15.48 ms | −1.5% / +0.0% / −0.1% |
+| **64K** | 62.44 · 16.02 ms | **64.31** · 15.55 ms | 63.28 · 15.80 ms | 64.12 · 15.59 ms | **+3.0%** / +1.6% / +0.3% |
+| **128K** | 57.26 · 17.46 ms | 63.08 · 15.85 ms | 61.77 · 16.19 ms | **63.20** · 15.82 ms | **+10.2%** / +2.1% / −0.2% |
+| **256K** | 49.19 · 20.33 ms | **61.37** · 16.29 ms | 58.50 · 17.09 ms | 60.85 · 16.43 ms | **+24.8%** / **+4.9%** / **+0.9%** |
+
+### 4.2 Batched GPU-Resident Scaling (`Qwen3.8-27B`, `B = 2, 4`, `-no-kvu`, `-ntg 128`)
+| Shape (`Ctx × B`, total KV) | `dense` (tok/s) | **`imi-m1730`** | `quest-512` | `ivf-128` | **IMI vs. Dense / Quest / IVF** |
+|---|---:|---:|---:|---:|---|
+| **64K × 2** (128K) | 101.93 | **107.77** | — | — | **+5.7%** |
+| **64K × 4** (256K) | 155.59 | **172.59** | 167.12 | 172.00 | **+10.9%** / **+3.3%** / **+0.3%** |
+| **128K × 2** (256K) | 88.42 | **104.30** | — | — | **+18.0%** |
+| **128K × 4** (512K) | 127.67 | **166.16** | 156.60 | 165.12 | **+30.1%** / **+6.1%** / **+0.6%** |
+
+- **Takeaway:** On 4× RTX 3090, **`imi-m1730` beats every baseline** at `256K × 1` (**+24.8%** vs. Dense, **+4.9%** vs. Quest, **+0.9%** vs. IVF) and at `128K × 4` (**+30.1%** vs. Dense, **+6.1%** vs. Quest, **+0.6%** vs. IVF), while keeping decode latency nearly flat across an 8× context increase (`15.49 → 16.29 ms/tok`).
+
+### 4.3 Standard All-Attention Model (`Qwen2.5-14B-Instruct-1M`, `d = 128`, 48/48 Attention Layers)
+- Generalized `sparse-d128.cu` (`IMI`, `Quest`, `IVF`) verified exact against Dense FA (`rel_l2 = 0.00018`, `max_abs = 0.00022` for all three methods).
+- Initial TP4 `128K × 1` preview: Dense `58.66 tok/s` → **`imi-m1730` `63.88 tok/s` (+8.9%)** *(full `32K → 256K`, batched `64K × 4` / `128K × 2`, and 128K LongPPL running detached on 4× 3090 now)*.
+
+---
+
+## 5. Additional Capability (Side-Effect): Tiered Host-RAM KV
+
+Because IMI reads only ~2–4K rows per step with 52–77% step-to-step reuse and uses a compact index (~6× smaller than Quest), the exact same selector naturally extends to host-RAM KV offloading behind a small GPU row cache when VRAM is exhausted (previously demonstrated **2.6×** aggregate throughput at 5 × 128K on 4× 2080 Ti with ~2× fewer PCIe misses than Quest).
+
+---
+
+## 6. Remaining Work for Final Submission
+
+1. **All-attention model suite (`Qwen2.5-14B-Instruct-1M`, 48/48 attention layers):** Complete `32K → 256K` GPU-KV speed scaling + LongPPL + RULER/NoLiMa (where attention dominates even at `B = 1`).
+2. **Per-operator CUDA decode breakdown:** Direct per-kernel timing (`matmuls` / `allreduce` / `DeltaNet` / `FlashAttention` vs. `IMI`) on 4× RTX 3090 for both models.
+3. **High-$n$ low-variance task sweeps:** Re-run RULER, NoLiMa, BABILong, and HELMET-QA with deterministic seeds and larger sample counts (using `cache_prompt: true` single-prefill switching).
+4. **System polish (Fixes #1–#3):** Dynamic workspace sizing (#1), per-sequence unified-KV indexing (#2), and $O(1)$ Phase-0 mask fast-path for 512K–1M contexts (#3).

@@ -1,0 +1,1130 @@
+From acca9d41aa0872f4e1c365ecc278dc568bfc71ce Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 08:51:18 +0000
+Subject: [PATCH 08/36] sparse decode: batched IMI/Quest (lib-batch-quest),
+ per-seq indexes, rebuild on shape change
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu |  95 +++++---
+ ggml/src/ggml-cuda/imi-lib.cu    | 389 ++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/imi-lib.h     |   8 +
+ ggml/src/ggml-cuda/quest-lib.cu  | 349 ++++++++++++++++-----------
+ ggml/src/ggml-cuda/quest-lib.h   |   7 +-
+ 5 files changed, 679 insertions(+), 169 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index 1e07bd13c..cdffa1e9b 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -1,29 +1,32 @@
+-// Sparse decode attention hook for FLASH_ATTN_EXT (single-sequence decode, long context).
+-// LLAMA_SPARSE_DECODE = imi | quest (unset: dense FA). KV: f16 or q8_0 (K and V same type), head dim 256,
+-// one KV head per device (as under -sm tensor). One index per (device, layer) keyed by the K cache base pointer.
+-// Build is eager on first use outside CUDA-graph capture; per-step work (incl. index refresh) is device-side.
++// Sparse decode attention hook for FLASH_ATTN_EXT (decode: one query row per sequence, long context).
++// LLAMA_SPARSE_DECODE = imi | quest (unset: dense FA). KV f16 or q8_0, head dim 256, one KV head per device
++// (as under -sm tensor), unified cache: mask row s = sequence s's visible cells. Up to 32 sequences per call.
++// One set of per-sequence indexes per (device, layer), keyed by the K cache base pointer. Indexes are (re)built
++// eagerly outside CUDA-graph capture when first seen or when the batch shape changes (n_seq differs or n_kv shrinks,
++// e.g. after a cache clear); per-step work incl. index refresh is device-side and graph-replay safe.
+ #include "imi-decode.cuh"
+ #include "imi-lib.h"
+ #include "quest-lib.h"
+ #include <map>
+ #include <mutex>
++#include <vector>
+ #include <cstdlib>
+ #include <cstring>
+ 
+ enum sparse_mode { SPARSE_NONE = 0, SPARSE_IMI = 1, SPARSE_QUEST = 2 };
+ 
+ struct sparse_state {
+-    void * ws    = nullptr;
+-    bool   built = false;
++    std::vector<void *> ws;          // per sequence
++    void ** ws_dev   = nullptr;      // device array of ws pointers
++    int     n_seq    = 0;
++    int     n_kv     = 0;            // n_kv at build time
++    bool    built    = false;
+ };
+ 
+ static std::mutex g_sp_mtx;
+ static std::map<std::pair<int, const void *>, sparse_state> g_sp;
+ 
+-static int sp_env(const char * name, int def) {
+-    const char * e = getenv(name);
+-    return e ? atoi(e) : def;
+-}
++static int sp_env(const char * name, int def) { const char * e = getenv(name); return e ? atoi(e) : def; }
+ 
+ static sparse_mode sp_mode() {
+     const char * e = getenv("LLAMA_SPARSE_DECODE");
+@@ -44,6 +47,7 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     static const int W       = sp_env("LLAMA_SPARSE_W", 1024);
+     static const int U       = sp_env("LLAMA_SPARSE_U", 1024);
+     static const int N_MAX   = sp_env("LLAMA_SPARSE_NMAX", 262144 + 8192);
++    static int dbg           = sp_env("LLAMA_SPARSE_DEBUG", 0);
+ 
+     const ggml_tensor * Q     = dst->src[0];
+     const ggml_tensor * K     = dst->src[1];
+@@ -51,13 +55,24 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const ggml_tensor * mask  = dst->src[3];
+     const ggml_tensor * sinks = dst->src[4];
+ 
++    if (dbg > 0 && Q->ne[0] == 256) {
++        dbg--;
++        fprintf(stderr, "[sparse] dev%d Q[%lld,%lld,%lld,%lld] nb[%zu,%zu,%zu] K[%lld,%lld,%lld,%lld] type %d nb1 %zu mask %s[%lld,%lld,%lld,%lld] nb1 %zu src5 %s\n",
++            ctx.device, (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
++            (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3], (int) K->type, K->nb[1],
++            mask ? "yes" : "no", mask ? (long long) mask->ne[0] : 0LL, mask ? (long long) mask->ne[1] : 0LL, mask ? (long long) mask->ne[2] : 0LL,
++            mask ? (long long) mask->ne[3] : 0LL, mask ? mask->nb[1] : 0, dst->src[5] ? "yes" : "no");
++    }
++
+     const bool q8 = K->type == GGML_TYPE_Q8_0;
+     const size_t row_bytes = q8 ? 272 : 512;
++    const int n_seq = (int) Q->ne[1];
+     if (!mask || sinks || dst->src[5] != nullptr || Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+         !(K->type == GGML_TYPE_F16 || q8) || V->type != K->type ||
+-        Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
+-        Q->ne[1] != 1 || Q->ne[3] != 1 || K->ne[2] != 1 || K->ne[3] != 1 || Q->ne[2] != 6 ||
+-        Q->nb[2] != 256 * sizeof(float) || K->nb[1] != row_bytes || V->nb[1] != row_bytes ||
++        Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 || n_seq < 1 || n_seq > 32 ||
++        Q->ne[3] != 1 || K->ne[2] != 1 || K->ne[3] != 1 || Q->ne[2] != 6 ||
++        Q->nb[2] != 256 * sizeof(float) || Q->nb[1] != 6 * 256 * sizeof(float) ||
++        K->nb[1] != row_bytes || V->nb[1] != row_bytes || mask->ne[1] < n_seq || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+         dst->type != GGML_TYPE_F32 || dst->nb[1] != 256 * sizeof(float)) {
+         return false;
+     }
+@@ -73,35 +88,61 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         st = &g_sp[{ ctx.device, key }];
+     }
+     cudaStream_t stream = ctx.stream();
+-    const half * mk = (const half *) mask->data; // row 0 = the single query row
++    const half * mk = (const half *) mask->data;
++    const size_t mstride = mask->nb[1] / sizeof(half);
+ 
+-    if (!st->built) {
++    const bool need_build = !st->built || st->n_seq != n_seq || n_kv < st->n_kv;
++    if (need_build) {
+         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+         CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+         if (cs != cudaStreamCaptureStatusNone) {
+             return false; // cannot allocate/build while capturing: dense FA for this step
+         }
+         const size_t bytes = mode == SPARSE_IMI ? imi_index_bytes(N_MAX) : quest_index_bytes(N_MAX);
+-        CUDA_CHECK(cudaMalloc(&st->ws, bytes));
+-        if (mode == SPARSE_IMI) {
+-            if (q8) imi_build_q8(st->ws, K->data, mk, n_kv, 12, stream);
+-            else    imi_build   (st->ws, (const half *) K->data, mk, n_kv, 12, stream);
+-        } else {
+-            if (q8) quest_build_q8(st->ws, K->data, mk, n_kv, stream);
+-            else    quest_build   (st->ws, (const half *) K->data, mk, n_kv, stream);
++        while ((int) st->ws.size() < n_seq) {
++            void * p = nullptr;
++            CUDA_CHECK(cudaMalloc(&p, bytes));
++            st->ws.push_back(p);
++        }
++        if (!st->ws_dev) {
++            CUDA_CHECK(cudaMalloc(&st->ws_dev, 32 * sizeof(void *)));
++        }
++        CUDA_CHECK(cudaMemcpyAsync(st->ws_dev, st->ws.data(), n_seq * sizeof(void *), cudaMemcpyHostToDevice, stream));
++        for (int s = 0; s < n_seq; ++s) {
++            const half * mrow = mk + (size_t) s * mstride;
++            if (mode == SPARSE_IMI) {
++                if (q8) imi_build_q8(st->ws[s], K->data, mrow, n_kv, 12, stream);
++                else    imi_build   (st->ws[s], (const half *) K->data, mrow, n_kv, 12, stream);
++            } else {
++                if (q8) quest_build_q8(st->ws[s], K->data, mrow, n_kv, stream);
++                else    quest_build   (st->ws[s], (const half *) K->data, mrow, n_kv, stream);
++            }
+         }
++        st->n_seq = n_seq;
++        st->n_kv  = n_kv;
+         st->built = true;
+     }
++    st->n_kv = n_kv;
+ 
+     float scale; memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+     const float * q = (const float *) Q->data;
+     float * out = (float *) dst->data;
+-    if (mode == SPARSE_IMI) {
+-        if (q8) imi_step_q8(st->ws, q, 1, K->data, V->data, mk, n_kv, M, W, U, scale, out, stream);
+-        else    imi_step   (st->ws, q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, M, W, U, scale, out, stream);
++    if (n_seq == 1) {
++        if (mode == SPARSE_IMI) {
++            if (q8) imi_step_q8(st->ws[0], q, 1, K->data, V->data, mk, n_kv, M, W, U, scale, out, stream);
++            else    imi_step   (st->ws[0], q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, M, W, U, scale, out, stream);
++        } else {
++            if (q8) quest_step_q8(st->ws[0], q, 1, K->data, V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
++            else    quest_step   (st->ws[0], q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
++        }
+     } else {
+-        if (q8) quest_step_q8(st->ws, q, 1, K->data, V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
+-        else    quest_step   (st->ws, q, 1, (const half *) K->data, (const half *) V->data, mk, n_kv, PAGES, W, U, scale, out, stream);
++        if (mode == SPARSE_IMI) {
++            if (q8) imi_step_batch_q8(st->ws_dev, n_seq, q, K->data, V->data, mk, mstride, n_kv, M, W, U, scale, out, stream);
++            else    imi_step_batch   (st->ws_dev, n_seq, q, (const half *) K->data, (const half *) V->data, mk, mstride, n_kv, M, W, U, scale, out, stream);
++        } else {
++            if (q8) quest_step_batch_q8(st->ws_dev, n_seq, q, K->data, V->data, mk, mstride, n_kv, PAGES, W, U, scale, out, stream);
++            else    quest_step_batch   (st->ws_dev, n_seq, q, (const half *) K->data, (const half *) V->data, mk, mstride, n_kv, PAGES, W, U, scale, out, stream);
++        }
+     }
+     return true;
+ }
+diff --git a/ggml/src/ggml-cuda/imi-lib.cu b/ggml/src/ggml-cuda/imi-lib.cu
+index 088ffab66..d373f6876 100644
+--- a/ggml/src/ggml-cuda/imi-lib.cu
++++ b/ggml/src/ggml-cuda/imi-lib.cu
+@@ -1,6 +1,7 @@
+ // IMI sparse decode attention library (see imi.h). Tuned on Turing (sm_75); valid on newer GPUs.
+ #include "imi-lib.h"
+ #include <math.h>
++#include <cstddef>
+ #include <cstdio>
+ #include <stdint.h>
+ #include "imi-kv.cuh"
+@@ -9,7 +10,7 @@ namespace {
+ constexpr int D = 256, HD = 128, G = 6, CB = 256, NC = CB * CB, PB = 64, CH = 128, NT = 256, ST = 512, EB = 8,
+               SMAX = 32768, AK = 32, CHUNK = 4096, MAXCHUNK = 1024, AGRID = 128, PBF = 256;   // PBF: max fused blocks
+ 
+-struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; float tau[6], t2max[6]; unsigned long long sub[8]; int qn; };
++struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; float tau[6], t2max[6]; unsigned long long sub[8]; int qn; void* self; };
+ struct Blk { int keys[32]; int rows[32]; unsigned char c1[32], c2[32], ok[32]; unsigned char pad[32]; unsigned bits; unsigned pad2[7]; };
+ static_assert(sizeof(Blk) % 32 == 0, "blk align");
+ 
+@@ -27,6 +28,7 @@ constexpr size_t O_PL = O_PM + al(G * PBF * 4);
+ constexpr size_t O_PACC = O_PL + al(G * PBF * 4);
+ constexpr size_t O_ASG = O_PACC + al((size_t)G * PBF * D * 4);
+ constexpr size_t O_CHK = O_ASG + al(2 * SMAX * 4);
++constexpr int MAXSEQ = 32;
+ constexpr int QCAP = 1 << 19;                                  // big-cell chunk queue capacity (chunks); overflow -> inline
+ constexpr size_t O_Q = O_CHK + al(2 * MAXCHUNK * 4);
+ constexpr size_t O_BLK = O_Q + al((size_t)QCAP * 8);   // CHK also holds the fused kernel's per-block counts (<= PBF)
+@@ -357,8 +359,10 @@ __global__ void combine_kernel(void* ws, float* out) {
+ 
+ extern "C" size_t imi_index_bytes(int n_max) { return O_BLK + al((size_t)((n_max + 31) / 32) * sizeof(Blk)); }
+ 
++__global__ void set_self_kernel(void* ws);
+ template <class KT> static void build_t(void* ws, KT K, const __half* mask, int n_kv, int iters, cudaStream_t s) {
+   cudaMemsetAsync(ws, 0, sizeof(State), s);
++  set_self_kernel<<<1, 1, 0, s>>>(ws);
+   clear_bits_kernel<<<256, 256, 0, s>>>(ws, n_kv);
+   vcount_kernel<<<(n_kv + CHUNK - 1) / CHUNK, 256, 0, s>>>(ws, mask, n_kv);
+   status_kernel<<<1, 1024, 0, s>>>(ws, mask, n_kv, 1, 1, 1);
+@@ -457,7 +461,361 @@ template <class KT>
+ #ifndef IMI_MINB
+ #define IMI_MINB 1
+ #endif
+-__global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* ws, const float* Q, KT K, KT V, const __half* mask,
++// Batched step: n_seq sequences (each its own index ws, mask row, Q rows, out rows; K/V shared) in one launch.
++__global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* wsa, int n_seq, const float* Q, KT K, KT V, const __half* mask0,
++                                                           size_t mstride, int n_kv, int M, int W, int U, float scale, float* out) {
++  extern __shared__ float smem[];
++  __shared__ float red[32]; __shared__ int smi[32];
++  __shared__ int s_tot[MAXSEQ], s_hi[MAXSEQ], s_wcut[MAXSEQ], s_nidx[MAXSEQ], s_due[MAXSEQ]; __shared__ float s_tau[MAXSEQ][2 * G];
++  State* st0 = S_(wsa[0]); const unsigned NB = gridDim.x; const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
++  constexpr int NWARP = FT / 32;
++  stamp(st0, 0);
++  const int span = (n_kv + NB - 1) / NB;
++  // ======== phase 1: per-sequence valid counts of this block's range; (seq, head) tasks: t1/t2 + threshold tau
++  for (int sq = 0; sq < n_seq; ++sq) {
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
++    int cnt = 0, mx = -1;
++    for (int c = b * span + tid; c < min(n_kv, (b + 1) * span); c += FT) if (VALID(mask, c)) { ++cnt; mx = max(mx, c); }
++    const float tc = block_red((float)cnt, red, false), tm = block_red((float)mx, red, true);
++    if (tid == 0) { chc[b] = (int)tc; chm[b] = (int)tm; }
++    if (b == 0 && tid == 0) { S_(ws)->n_rows = 0; S_(ws)->qn = 0; }
++  }
++  for (int task = b; task < n_seq * G; task += NB) {
++    const int sq = task / G, g = task % G; void* ws = wsa[sq]; State* st = S_(ws); float* TT = P<float>(ws, O_TT);
++    float* t1 = smem; float* t2 = t1 + CB; float* qs = t2 + CB; int* cdf = reinterpret_cast<int*>(qs + D);
++    __syncthreads();
++    for (int x = tid; x < D; x += FT) qs[x] = Q[((size_t)sq * G + g) * D + x];
++    __syncthreads();
++    {
++      const __half* CT = P<__half>(ws, O_CTH); float a[4] = {0, 0, 0, 0}, c2[4] = {0, 0, 0, 0};
++#pragma unroll 16
++      for (int x = 0; x < HD; ++x) {
++        a[x & 3] += qs[x] * __half2float(CT[(size_t)x * CB + tid]); c2[x & 3] += qs[HD + x] * __half2float(CT[(size_t)(HD + x) * CB + tid]);
++      }
++      const float t1v = a[0] + a[1] + a[2] + a[3], t2v = c2[0] + c2[1] + c2[2] + c2[3];
++      t1[tid] = t1v; t2[tid] = t2v; TT[(g * 2) * CB + tid] = t1v; TT[(g * 2 + 1) * CB + tid] = t2v;
++    }
++    __syncthreads();
++    float t2mx, t2mn, t1mx, t1mn;
++    { float a = t2[tid], bq = -t2[tid], c = t1[tid], d = -t1[tid];
++      for (int o = 16; o; o >>= 1) { a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o)); bq = fmaxf(bq, __shfl_xor_sync(0xffffffffu, bq, o));
++        c = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, o)); d = fmaxf(d, __shfl_xor_sync(0xffffffffu, d, o)); }
++      float* r4 = reinterpret_cast<float*>(cdf + 1025 + 8);
++      if (lane == 0) { r4[w * 4] = a; r4[w * 4 + 1] = bq; r4[w * 4 + 2] = c; r4[w * 4 + 3] = d; }
++      __syncthreads();
++      a = r4[0]; bq = r4[1]; c = r4[2]; d = r4[3];
++      for (int k = 1; k < NWARP; ++k) { a = fmaxf(a, r4[k * 4]); bq = fmaxf(bq, r4[k * 4 + 1]); c = fmaxf(c, r4[k * 4 + 2]); d = fmaxf(d, r4[k * 4 + 3]); }
++      t2mx = a; t2mn = -bq; t1mx = c; t1mn = -d; }
++    constexpr int NBN = 1024;
++    const float bw = fmaxf(t2mx - t2mn, 1e-20f) / NBN;
++    for (int x = tid; x <= NBN; x += FT) cdf[x] = 0;
++    __syncthreads();
++    atomicAdd(&cdf[min(NBN - 1, (int)((t2[tid] - t2mn) / bw))], 1);
++    __syncthreads();
++    { const int per = NBN / FT, b0 = NBN - (tid + 1) * per;
++      int loc = 0; for (int x = 0; x < per; ++x) loc += cdf[b0 + x];
++      int tot; int run = block_scan_excl<FT>(loc, smi, tot);
++      for (int x = per - 1; x >= 0; --x) { run += cdf[b0 + x]; cdf[b0 + x] = run; }
++      if (tid == 0) cdf[NBN] = 0; }
++    __syncthreads();
++    {
++      __shared__ int okc[NWARP]; __shared__ float s_lo, s_hi2;
++      if (tid == 0) { s_lo = t1mn + t2mn; s_hi2 = t1mx + t2mx; }
++      const float ibw = 1.f / bw; float tl[8];
++#pragma unroll
++      for (int k = 0; k < 8; ++k) tl[k] = t1[lane + 32 * k];
++      __syncthreads();
++      for (int rnd = 0; rnd < 6; ++rnd) {
++        const float lo = s_lo, hh = s_hi2, mid = lo + (hh - lo) * (w + 1) / (NWARP + 1);
++        int c = 0;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) { const float x = (mid - tl[k] - t2mn) * ibw; c += cdf[x <= 0.f ? 0 : (x >= (float)NBN ? NBN : (int)x)]; }
++        for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
++        if (lane == 0) okc[w] = c >= M;
++        __syncthreads();
++        if (tid == 0) { int k = 0; while (k < NWARP && okc[k]) ++k;
++          const float nlo = k == 0 ? lo : lo + (hh - lo) * k / (NWARP + 1), nhi = k == NWARP ? hh : lo + (hh - lo) * (k + 1) / (NWARP + 1);
++          s_lo = nlo; s_hi2 = nhi; }
++        __syncthreads();
++      }
++      if (tid == 0) { st->tau[g] = s_lo; st->t2max[g] = t2mx; }
++    }
++  }
++  grid_barrier(st0, NB);
++  stamp(st0, 1);
++  // ======== status per sequence (warp per sequence, redundant in every block): totals, hi, window cutoff, update decision
++  for (int sq = w; sq < n_seq; sq += NWARP) {
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
++    int tot = 0, hi = 0;
++    for (int i = lane; i < (int)NB; i += 32) { tot += __ldcg(&chc[i]); hi = max(hi, __ldcg(&chm[i]) + 1); }
++    for (int o = 16; o; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
++    int need = W, chunk = -1;                                   // walk chunk counts from the end, 32 at a time
++    for (int top = NB - 1; top >= 0 && chunk < 0; top -= 32) {
++      const int i = top - lane; const int c_ = i >= 0 ? __ldcg(&chc[i]) : 0;
++      int incl = c_; for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
++      const unsigned hit = __ballot_sync(0xffffffffu, i >= 0 && incl >= need);
++      if (hit) { const int L = __ffs(hit) - 1; const int before = __shfl_sync(0xffffffffu, incl - c_, L); chunk = top - L; need -= before; }
++      else need -= __shfl_sync(0xffffffffu, incl, 31);
++    }
++    int wcut = 0;
++    if (chunk >= 0) {                                           // inside the chunk: 256 cells per step, 8 consecutive cells per lane
++      const int r0 = chunk * span, r1 = min(n_kv, r0 + span);
++      for (int top = r1 - 1; top >= r0; top -= 256) {
++        const int hi8 = top - 8 * lane;                          // lane covers cells hi8 .. hi8-7 (descending)
++        unsigned vb = 0;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) { const int c = hi8 - k; if (c >= r0 && VALID(mask, c)) vb |= 1u << k; }
++        const int v = __popc(vb); int incl = v;
++        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
++        const unsigned hit = __ballot_sync(0xffffffffu, incl >= need);
++        if (hit) { const int L = __ffs(hit) - 1; const int nd = need - __shfl_sync(0xffffffffu, incl - v, L); const unsigned vbL = __shfl_sync(0xffffffffu, vb, L);
++          unsigned x = vbL; for (int k = 1; k < nd; ++k) x &= x - 1; wcut = top - 8 * L - (__ffs(x) - 1); break; }
++        need -= __shfl_sync(0xffffffffu, incl, 31);
++      }
++    }
++    if (lane == 0) { const int ni = __ldcg(&st->n_indexed); s_tot[sq] = tot; s_hi[sq] = hi; s_wcut[sq] = wcut; s_nidx[sq] = ni; s_due[sq] = (hi - ni >= max(U, 1)) ? 1 : 0;
++      for (int k = 0; k < 2 * G; ++k) s_tau[sq][k] = __ldcg(k < G ? &st->tau[k] : &st->t2max[k - G]); }
++  }
++  __syncthreads();
++  if (b == 0 && tid < n_seq) { State* st = S_(wsa[tid]); st->n_valid = s_tot[tid]; st->hi = s_hi[tid]; st->wcut = s_wcut[tid]; st->due = s_due[tid]; }
++  // ======== (rare) in-launch index update, sequence by sequence (decision is uniform across blocks)
++  for (int sq = 0; sq < n_seq; ++sq) {
++    if (!s_due[sq]) continue;
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; const int hi = s_hi[sq], n_idx0 = s_nidx[sq];
++    float* ks = smem; float* sd = smem;
++    __shared__ int cid[AKF];
++    for (int h = 0; h < 2; ++h) {
++      const float* CT = P<float>(ws, O_CT) + (size_t)h * HD * CB; const float cn = P<float>(ws, O_CN)[h * CB + tid];
++      for (int t0 = b * AKF; t0 < hi - n_idx0; t0 += NB * AKF) {
++        if (tid < AKF) cid[tid] = t0 + tid < hi - n_idx0 ? n_idx0 + t0 + tid : -1;
++        __syncthreads();
++        for (int x = tid; x < AKF * HD; x += FT) { const int k = x / HD, dd = x % HD, c = cid[k]; ks[k * (HD + 1) + dd] = c >= 0 ? K.at(c, h * HD + dd) : 0.f; }
++        __syncthreads();
++        float acc[AKF];
++#pragma unroll
++        for (int k = 0; k < AKF; ++k) acc[k] = 0.f;
++        for (int dd = 0; dd < HD; ++dd) { const float cv = CT[dd * CB + tid];
++#pragma unroll
++          for (int k = 0; k < AKF; ++k) acc[k] += ks[k * (HD + 1) + dd] * cv; }
++        __syncthreads();
++#pragma unroll
++        for (int k = 0; k < AKF; ++k) sd[k * (CB + 1) + tid] = cn - 2.f * acc[k];
++        __syncthreads();
++        for (int k = w; k < AKF; k += NWARP) {
++          const int c = cid[k]; if (c < 0) continue;
++          float best = INFINITY; int bi = 0;
++          for (int j = lane; j < CB; j += 32) if (sd[k * (CB + 1) + j] < best) { best = sd[k * (CB + 1) + j]; bi = j; }
++          for (int o = 16; o; o >>= 1) { const float ob = __shfl_xor_sync(0xffffffffu, best, o); const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ob < best || (ob == best && oi < bi)) { best = ob; bi = oi; } }
++          if (lane == 0) { Blk& bk = B_(ws)[c >> 5]; if (h == 0) bk.c1[c & 31] = (unsigned char)bi; else bk.c2[c & 31] = (unsigned char)bi; bk.ok[c & 31] = VALID(mask, c); }
++        }
++        __syncthreads();
++      }
++    }
++    int* cur = P<int>(ws, O_CUR); int* off = P<int>(ws, O_OFF);
++    for (int i = b * FT + tid; i < NC; i += NB * FT) cur[i] = 0;
++    grid_barrier(st0, NB);
++    for (int i = b * FT + tid; i < hi; i += NB * FT) { const Blk* bk = &B_(ws)[i >> 5]; if (__ldcg(&bk->ok[i & 31])) atomicAdd(&cur[__ldcg(&bk->c1[i & 31]) * CB + __ldcg(&bk->c2[i & 31])], 1); }
++    grid_barrier(st0, NB);
++    if (b == 0) {
++      const int per = NC / FT, b0 = tid * per;
++      int loc = 0; for (int x = 0; x < per; ++x) loc += ldi(&cur[b0 + x]);
++      int t2; int run = block_scan_excl<FT>(loc, smi, t2);
++      for (int x = 0; x < per; ++x) { const int v = ldi(&cur[b0 + x]); off[b0 + x] = run; cur[b0 + x] = run; run += v; }
++      if (tid == FT - 1) off[NC] = run;
++    }
++    grid_barrier(st0, NB);
++    for (int i = b * FT + tid; i < hi; i += NB * FT) { const Blk* bk = &B_(ws)[i >> 5];
++      if (__ldcg(&bk->ok[i & 31])) KEY(ws, atomicAdd(&cur[__ldcg(&bk->c1[i & 31]) * CB + __ldcg(&bk->c2[i & 31])], 1)) = i; }
++    __syncthreads();
++    if (tid == 0) s_nidx[sq] = hi;
++    if (b == 0 && tid == 0) { S_(ws)->n_indexed = hi; S_(ws)->due = 0; }
++    grid_barrier(st0, NB);
++  }
++  stamp(st0, 2);
++  // ======== phase 2: append window cells and selected postings directly to each sequence's row list (bitmap dedupe)
++  {
++    const int gw = b * NWARP + w, NWT = NB * NWARP;
++    for (int sq = 0; sq < n_seq; ++sq) {                        // window + unindexed cells
++      void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); Blk* B = B_(ws);
++      const int wlo = min(s_nidx[sq], s_wcut[sq]);
++      for (int c0 = wlo + gw * 32; c0 < n_kv; c0 += NWT * 32) {
++        const int r = c0 + lane; bool nw = false;
++        if (r < n_kv && VALID(mask, r)) { const unsigned bit = 1u << (r & 31); nw = !(atomicOr(&B[r >> 5].bits, bit) & bit); }
++        const unsigned bal = __ballot_sync(0xffffffffu, nw);
++        if (bal) { int base = 0; if (lane == 0) base = atomicAdd(&st->n_rows, __popc(bal)); base = __shfl_sync(0xffffffffu, base, 0);
++          if (nw) ROW(ws, base + __popc(bal & ((1u << lane) - 1))) = r; }
++      }
++    }
++    int* clist = reinterpret_cast<int*>(smem) + w * CB;
++    float* tts = smem + NWARP * CB;                             // n_seq == 1 fast path: that sequence's t1/t2 cached in smem
++    const bool c1 = n_seq == 1;
++    if (c1) { const float* TT0 = P<float>(wsa[0], O_TT); for (int x = tid; x < G * 2 * CB; x += FT) tts[x] = ldf(&TT0[x]); __syncthreads(); }
++    for (int task = gw; task < n_seq * G * CB; task += NWT) {   // warp per (seq, head, row i)
++      const int sq = task / (G * CB), g = (task / CB) % G, i = task % CB;
++      if (s_nidx[sq] <= 0) continue;
++      void* ws = wsa[sq]; State* st = S_(ws); Blk* B = B_(ws); const float* TT = P<float>(ws, O_TT); const int* off = P<int>(ws, O_OFF);
++      const float tau = s_tau[sq][g], t1i = c1 ? tts[(g * 2) * CB + i] : ldf(&TT[(g * 2) * CB + i]);
++      if (t1i + s_tau[sq][G + g] < tau) continue;
++      int nq = 0;
++#pragma unroll
++      for (int k = 0; k < CB / 32; ++k) {
++        const int j = k * 32 + lane; const bool q = t1i + (c1 ? tts[(g * 2 + 1) * CB + j] : ldf(&TT[(g * 2 + 1) * CB + j])) >= tau;
++        const unsigned bal = __ballot_sync(0xffffffffu, q);
++        if (q) clist[nq + __popc(bal & ((1u << lane) - 1))] = i * CB + j;
++        nq += __popc(bal);
++      }
++      __syncwarp();
++      for (int c0 = 0; c0 < nq; c0 += 32) {
++        const int ci = c0 + lane; int o0 = 0, sz = 0;
++        if (ci < nq) { const int cell = clist[ci]; o0 = ldi(&off[cell]); sz = ldi(&off[cell + 1]) - o0; }
++        const bool big = sz > 8;
++        {
++          int kk[8]; unsigned nwm = 0;
++#pragma unroll
++          for (int k = 0; k < 8; ++k) kk[k] = (!big && k < sz) ? ldi(&KEY(ws, o0 + k)) : -1;
++          unsigned old8[8];
++#pragma unroll
++          for (int k = 0; k < 8; ++k) old8[k] = kk[k] >= 0 ? atomicOr(&B[kk[k] >> 5].bits, 1u << (kk[k] & 31)) : 0xffffffffu;
++#pragma unroll
++          for (int k = 0; k < 8; ++k) if (kk[k] >= 0 && !(old8[k] & (1u << (kk[k] & 31)))) nwm |= 1u << k;
++          const int cnt = __popc(nwm); int incl = cnt;
++          for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
++          int base = 0; if (lane == 31 && incl) base = atomicAdd(&st->n_rows, incl);
++          base = __shfl_sync(0xffffffffu, base, 31) + incl - cnt;
++#pragma unroll
++          for (int k = 0; k < 8; ++k) if (nwm & (1u << k)) ROW(ws, base++) = kk[k];
++        }
++        bool inl = false;
++        if (big) {
++          int* qq = P<int>(ws, O_Q); const int nch = (sz + 31) / 32; const int q0 = atomicAdd(&st->qn, nch);
++          if (q0 + nch <= QCAP) { for (int c = 0; c < nch; ++c) { qq[2 * (q0 + c)] = o0 + 32 * c; qq[2 * (q0 + c) + 1] = min(32, sz - 32 * c); } }
++          else inl = true;
++        }
++        unsigned pend = __ballot_sync(0xffffffffu, inl);
++        while (pend) {
++          const int src = __ffs(pend) - 1; pend &= pend - 1;
++          const int so = __shfl_sync(0xffffffffu, o0, src), ss = __shfl_sync(0xffffffffu, sz, src);
++          for (int k0 = 0; k0 < ss; k0 += 32) {
++            const int k = k0 + lane; const int r = k < ss ? ldi(&KEY(ws, so + k)) : -1; bool nw = false;
++            if (r >= 0) { const unsigned bit = 1u << (r & 31); nw = !(atomicOr(&B[r >> 5].bits, bit) & bit); }
++            const unsigned bal = __ballot_sync(0xffffffffu, nw);
++            if (bal) { int base = 0; if (lane == 0) base = atomicAdd(&st->n_rows, __popc(bal)); base = __shfl_sync(0xffffffffu, base, 0);
++              if (nw) ROW(ws, base + __popc(bal & ((1u << lane) - 1))) = r; }
++          }
++        }
++      }
++      __syncwarp();
++    }
++  }
++  grid_barrier(st0, NB);
++  {                                                             // drain the big-cell queues
++    const int gw = b * NWARP + w;
++    for (int sq = 0; sq < n_seq; ++sq) {
++      void* ws = wsa[sq]; State* st = S_(ws); Blk* B = B_(ws); const int* qq = P<int>(ws, O_Q); const int qn = min(ldi(&st->qn), QCAP);
++      for (int t = gw; t < qn; t += NB * NWARP) {
++        const int so = ldi(&qq[2 * t]), ln = ldi(&qq[2 * t + 1]);
++        const int r = lane < ln ? ldi(&KEY(ws, so + lane)) : -1;
++        bool nw = false; if (r >= 0) { const unsigned bit = 1u << (r & 31); nw = !(atomicOr(&B[r >> 5].bits, bit) & bit); }
++        const unsigned bal = __ballot_sync(0xffffffffu, nw);
++        if (bal) { int base = 0; if (lane == 0) base = atomicAdd(&st->n_rows, __popc(bal)); base = __shfl_sync(0xffffffffu, base, 0);
++          if (nw) ROW(ws, base + __popc(bal & ((1u << lane) - 1))) = r; }
++      }
++    }
++  }
++  grid_barrier(st0, NB);
++  stamp(st0, 3);
++  // ======== phase 3: attention. Blocks are split statically over sequences (bps blocks per sequence).
++  const int bps = n_seq <= (int)NB ? (int)NB / n_seq : 1;
++  for (int sq = (n_seq <= (int)NB ? b / bps : b); sq < n_seq && (n_seq > (int)NB || b < n_seq * bps); sq += (n_seq <= (int)NB ? n_seq : (int)NB)) {
++    const int lb = n_seq <= (int)NB ? b % bps : 0;
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); Blk* B = B_(ws);
++    float* qsm = smem; float* mbuf = qsm + G * D; float* mml = mbuf + 4 * G * D;
++    __syncthreads();
++    for (int x = tid; x < G * D; x += FT) qsm[x] = Q[(size_t)sq * G * D + x] * scale;
++    __syncthreads();
++    float m[G], l[G], acc[G][8];
++#pragma unroll
++    for (int g = 0; g < G; ++g) { m[g] = -INFINITY; l[g] = 0.f;
++#pragma unroll
++      for (int k = 0; k < 8; ++k) acc[g][k] = 0.f; }
++    const int nr = ldi(&st->n_rows), NWT = bps * NWARP, gw = w * bps + lb;
++    const int per = (nr + NWT - 1) / NWT, r0 = min(nr, gw * per), r1 = min(nr, r0 + per);
++    for (int jb = r0; jb < r1; jb += 32) {
++      const int myrow = jb + lane < r1 ? ldi(&ROW(ws, jb + lane)) : 0, nb_ = min(32, r1 - jb);
++      for (int jj = 0; jj < nb_; jj += 2) {
++        const bool hb = jj + 1 < nb_;
++        const int ra = __shfl_sync(0xffffffffu, myrow, jj), rb = __shfl_sync(0xffffffffu, myrow, hb ? jj + 1 : jj);
++        float ka[8], kb[8], va[8], vb[8];
++        K.oct(ra, lane, ka); K.oct(rb, lane, kb); V.oct(ra, lane, va); V.oct(rb, lane, vb);
++        const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]);
++        if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; }
++        row_update2(qsm, lane, ka, va, ma, kb, vb, hb ? mb : -INFINITY, m, l, acc);
++      }
++    }
++    for (int half = 4; half >= 1; half >>= 1) {
++      if (w >= half && w < 2 * half) {
++        float* bf = mbuf + (w - half) * G * D; float* bm = mml + (w - half) * G * 2;
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++          *reinterpret_cast<float4*>(&bf[g * D + lane * 8]) = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
++          *reinterpret_cast<float4*>(&bf[g * D + lane * 8 + 4]) = make_float4(acc[g][4], acc[g][5], acc[g][6], acc[g][7]);
++          if (lane == 0) { bm[g * 2] = m[g]; bm[g * 2 + 1] = l[g]; }
++        }
++      }
++      __syncthreads();
++      if (w < half) {
++        const float* bf = mbuf + w * G * D; const float* bm = mml + w * G * 2;
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++          const float mo = bm[g * 2], lo2 = bm[g * 2 + 1], mn = fmaxf(m[g], mo);
++          if (mn == -INFINITY) continue;
++          const float ca = __expf(m[g] - mn), cb = __expf(mo - mn);
++          const float4 u0 = *reinterpret_cast<const float4*>(&bf[g * D + lane * 8]), u1 = *reinterpret_cast<const float4*>(&bf[g * D + lane * 8 + 4]);
++          const float o8[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
++#pragma unroll
++          for (int k = 0; k < 8; ++k) acc[g][k] = acc[g][k] * ca + o8[k] * cb;
++          l[g] = l[g] * ca + lo2 * cb; m[g] = mn;
++        }
++      }
++      __syncthreads();
++    }
++    if (w == 0) {
++      float* pm = P<float>(ws, O_PM); float* pl = P<float>(ws, O_PL); float* pacc = P<float>(ws, O_PACC);
++#pragma unroll
++      for (int g = 0; g < G; ++g) {
++        float* dst = pacc + ((size_t)g * bps + lb) * D + lane * 8;
++        *reinterpret_cast<float4*>(dst) = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
++        *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[g][4], acc[g][5], acc[g][6], acc[g][7]);
++        if (lane == 0) { pm[g * bps + lb] = m[g]; pl[g * bps + lb] = l[g]; }
++      }
++    }
++  }
++  grid_barrier(st0, NB);
++  stamp(st0, 4);
++  // ======== phase 4: combine, warp per (sequence, output element); lanes preload the <= 8 * 32 partials
++  for (int o = b * NWARP + w; o < n_seq * G * D; o += NB * NWARP) {
++    const int sq = o / (G * D), g = (o / D) % G, c = o % D; void* ws = wsa[sq];
++    const float* pm = P<float>(ws, O_PM); const float* pl = P<float>(ws, O_PL); const float* pacc = P<float>(ws, O_PACC);
++    float mi[8], li[8], ai[8];
++#pragma unroll
++    for (int k = 0; k < 8; ++k) { const int i = lane + 32 * k; const bool ok = i < bps;
++      mi[k] = ok ? ldf(&pm[g * bps + i]) : -INFINITY; li[k] = ok ? ldf(&pl[g * bps + i]) : 0.f; ai[k] = ok ? ldf(&pacc[((size_t)g * bps + i) * D + c]) : 0.f; }
++    float Mx = -INFINITY;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) Mx = fmaxf(Mx, mi[k]);
++    for (int k = 16; k; k >>= 1) Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, k));
++    float num = 0.f, den = 0.f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) if (mi[k] != -INFINITY) { const float wt = __expf(mi[k] - Mx); num += wt * ai[k]; den += wt * li[k]; }
++    num = warp_sum(num); den = warp_sum(den);
++    if (lane == 0) out[o] = den > 0.f ? num / den : 0.f;
++  }
++  stamp(st0, 5);
++}
++// v2 single-sequence kernel (tag imi-lib-v2), used for n_seq == 1: no per-sequence loops, smem-cached t1/t2.
++template <class KT>
++__global__ void __launch_bounds__(FT, IMI_MINB) fused_step_single_kernel(void* ws, const float* Q, KT K, KT V, const __half* mask,
+                                                            int n_kv, int M, int W, int U, float scale, float* out) {
+   extern __shared__ float smem[];
+   __shared__ float red[32]; __shared__ int smi[32]; __shared__ int s_chunk, s_need, s_wcut;
+@@ -792,25 +1150,38 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* ws, cons
+ }
+ }  // namespace
+ static int g_fused_blocks = 0;
+-static size_t fused_smem() { const size_t a = (size_t)(5 * G * D + 4 * G * 2) * 4, b2 = (size_t)(G * 2 * CB + 2 * G + 8 * CB) * 4, c = (size_t)(2 * CB + D + 1025 + 8 + 32) * 4; return a > b2 ? (a > c ? a : c) : (b2 > c ? b2 : c); }
++static size_t fused_smem() { const size_t a = (size_t)(5 * G * D + 4 * G * 2) * 4, b2 = (size_t)(8 * CB + G * 2 * CB) * 4, c = (size_t)(2 * CB + D + 1025 + 8 + 32) * 4; return a > b2 ? (a > c ? a : c) : (b2 > c ? b2 : c); }
+ extern "C" int imi_fused_blocks() {
+   if (!g_fused_blocks) {
+     int dev, sms, occ; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+     int o2; cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fused_step_kernel<KVF16>, FT, fused_smem());
+     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, fused_step_kernel<KVQ8>, FT, fused_smem()); occ = occ < o2 ? occ : o2;
++    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, fused_step_single_kernel<KVF16>, FT, fused_smem()); occ = occ < o2 ? occ : o2;
++    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, fused_step_single_kernel<KVQ8>, FT, fused_smem()); occ = occ < o2 ? occ : o2;
+     g_fused_blocks = sms * (occ < IMI_MINB ? occ : IMI_MINB); if (g_fused_blocks > PBF) g_fused_blocks = PBF;
+   }
+   return g_fused_blocks;
+ }
++__global__ void set_self_kernel(void* ws) { S_(ws)->self = ws; }
++static void* const* self_ptr(void* ws) { return reinterpret_cast<void* const*>(reinterpret_cast<char*>(ws) + offsetof(State, self)); }
+ extern "C" void imi_step(void* ws, const float* Q, int n_seq, const __half* K, const __half* V, const __half* mask, int n_kv,
+                          int M, int W, int U, float scale, float* out, cudaStream_t s) {
+   (void)n_seq;
+-  fused_step_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws, Q, KVF16{K}, KVF16{V}, mask, n_kv, M, W, U, scale, out);
++  fused_step_single_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws, Q, KVF16{K}, KVF16{V}, mask, n_kv, M, W, U, scale, out);
+ }
+ extern "C" void imi_step_q8(void* ws, const float* Q, int n_seq, const void* K, const void* V, const __half* mask, int n_kv,
+                             int M, int W, int U, float scale, float* out, cudaStream_t s) {
+   (void)n_seq;
+-  fused_step_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, n_kv, M, W, U, scale, out);
++  fused_step_single_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, n_kv, M, W, U, scale, out);
++}
++extern "C" void imi_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __half* K, const __half* V, const __half* mask,
++                               size_t mask_row_stride, int n_kv, int M, int W, int U, float scale, float* out, cudaStream_t s) {
++  // (n_seq == 1 through the batch API also works; callers wanting the fastest single-sequence path use imi_step)
++  fused_step_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws_dev, n_seq, Q, KVF16{K}, KVF16{V}, mask, mask_row_stride, n_kv, M, W, U, scale, out);
++}
++extern "C" void imi_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
++                                  size_t mask_row_stride, int n_kv, int M, int W, int U, float scale, float* out, cudaStream_t s) {
++  fused_step_kernel<<<imi_fused_blocks(), FT, fused_smem(), s>>>(ws_dev, n_seq, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, mask_row_stride, n_kv, M, W, U, scale, out);
+ }
+ 
+ extern "C" void imi_dense_reference(void* ws, const float* Q, const __half* K, const __half* V, const __half* mask, int n_kv,
+@@ -824,11 +1195,7 @@ extern "C" void imi_dense_reference_q8(void* ws, const float* Q, const void* K,
+   combine_kernel<<<G, D, 0, s>>>(ws, out);
+ }
+ extern "C" void imi_debug_state(const void* ws, int out6[6]) { cudaMemcpy(out6, ws, 6 * sizeof(int), cudaMemcpyDeviceToHost); }
+-extern "C" void imi_debug_timing(const void* ws, double out_us[8]) {
++extern "C" void imi_debug_timing(const void* ws, double out_us[8]) {   // {t1t2+tau+counts, status/update, select+drain, attention, combine, -,-,-}
+   State st; cudaMemcpy(&st, ws, sizeof(State), cudaMemcpyDeviceToHost);
+-  printf("   [sub] head0: t1t2 %.1f cdf %.1f bisect %.1f\n", (st.sub[4] - st.tstamp[0]) * 1e-3, (st.sub[5] - st.sub[4]) * 1e-3, (st.sub[6] - st.sub[5]) * 1e-3);
+-  printf("   [sub] window-append %.1f | select rest %.1f | attn: start->loop %.1f loop %.1f merge %.1f write+barrier %.1f\n",
+-         (st.sub[0] - st.tstamp[2]) * 1e-3, (st.tstamp[3] - st.sub[0]) * 1e-3, (st.sub[1] - st.tstamp[3]) * 1e-3, (st.sub[2] - st.sub[1]) * 1e-3,
+-         (st.sub[3] - st.sub[2]) * 1e-3, (st.tstamp[4] - st.sub[3]) * 1e-3);
+-  for (int i = 0; i < 8; ++i) out_us[i] = st.tstamp[i + 1] >= st.tstamp[i] ? (st.tstamp[i + 1] - st.tstamp[i]) * 1e-3 : 0.0;
++  for (int i = 0; i < 8; ++i) out_us[i] = i < 5 && st.tstamp[i + 1] >= st.tstamp[i] ? (st.tstamp[i + 1] - st.tstamp[i]) * 1e-3 : 0.0;
+ }
+diff --git a/ggml/src/ggml-cuda/imi-lib.h b/ggml/src/ggml-cuda/imi-lib.h
+index ce52131a8..c5af3005e 100644
+--- a/ggml/src/ggml-cuda/imi-lib.h
++++ b/ggml/src/ggml-cuda/imi-lib.h
+@@ -39,6 +39,14 @@ int imi_fused_blocks(void);
+ // Debug: per-phase times of the last fused imi_step in us: {t1t2+threshold+counts, status+update, select+append, attention, combine, -,-,-}.
+ void imi_debug_timing(const void* ws, double out_us[8]);
+ 
++// Batched step: n_seq <= 32 sequences in ONE launch under shared barriers. ws_dev = DEVICE array of n_seq workspaces (each built
++// with imi_build on its own mask row); K/V shared (unified cache); mask row s at mask + s * mask_row_stride (elements);
++// Q [n_seq][6][256], out [n_seq][6][256]. Sequence 0's ws also holds the barrier state.
++void imi_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __half* K, const __half* V, const __half* mask,
++                    size_t mask_row_stride, int n_kv, int M, int W, int U, float scale, float* out, cudaStream_t s);
++void imi_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
++                       size_t mask_row_stride, int n_kv, int M, int W, int U, float scale, float* out, cudaStream_t s);
++
+ // q8_0 KV variants (llama.cpp block_q8_0 rows: 8 x {f16 d; int8 qs[32]} = 272 B per 256-dim row; K/V not transposed).
+ void imi_build_q8(void* ws, const void* K, const __half* mask, int n_kv, int iters, cudaStream_t s);
+ void imi_step_q8(void* ws, const float* Q, int n_seq, const void* K, const void* V, const __half* mask, int n_kv,
+diff --git a/ggml/src/ggml-cuda/quest-lib.cu b/ggml/src/ggml-cuda/quest-lib.cu
+index aecc3f1bd..3284af6a7 100644
+--- a/ggml/src/ggml-cuda/quest-lib.cu
++++ b/ggml/src/ggml-cuda/quest-lib.cu
+@@ -1,11 +1,12 @@
+ // Quest page-level sparse decode attention, single persistent launch per step (see quest.h).
+ #include "quest-lib.h"
+ #include <math.h>
++#include <cstddef>
+ #include <stdint.h>
+ #include "imi-kv.cuh"
+ namespace {
+-constexpr int D = 256, G = 6, PG = 16, CH = 128, FT = 256, MAXCHUNK = 1024, PBF = 256, NBIN = 2048;
+-struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; };
++constexpr int D = 256, G = 6, PG = 16, CH = 128, FT = 256, MAXCHUNK = 1024, PBF = 256, NBIN = 2048, MAXSEQ = 32, NWARP = FT / 32;
++struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; void* self; };
+ struct QBlk {                       // 32 cells = 2 pages
+   int rows[32]; unsigned bits; unsigned pv; unsigned pad[6];
+   float sc[G][2]; float pad2[4];
+@@ -36,13 +37,15 @@ __device__ __forceinline__ int block_scan_excl(int v, int* sm, int& total) {
+   __syncthreads(); const int pre = (w ? sm[w - 1] : 0) + x - v; total = sm[FT / 32 - 1]; __syncthreads(); return pre;
+ }
+ __device__ __forceinline__ unsigned long long gtime() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
++__device__ __forceinline__ unsigned atom_add_acqrel(unsigned* p, unsigned v) { unsigned o; asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;" : "=r"(o) : "l"(p), "r"(v) : "memory"); return o; }
++__device__ __forceinline__ unsigned ld_acquire(const unsigned* p) { unsigned v; asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
++__device__ __forceinline__ void st_release(unsigned* p, unsigned v) { asm volatile("st.release.gpu.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+ __device__ __forceinline__ void grid_barrier(State* st, unsigned nb) {
+   __syncthreads();
+   if (threadIdx.x == 0) {
+-    volatile unsigned* gen = &st->bar_gen; const unsigned g = *gen; __threadfence();
+-    if (atomicAdd(&st->bar_cnt, 1u) == nb - 1) { st->bar_cnt = 0; __threadfence(); atomicAdd(&st->bar_gen, 1u); }
+-    else while (*gen == g) {}
+-    __threadfence();
++    const unsigned g = ld_acquire(&st->bar_gen);
++    if (atom_add_acqrel(&st->bar_cnt, 1u) == nb - 1) { st->bar_cnt = 0; st_release(&st->bar_gen, g + 1); }
++    else while (ld_acquire(&st->bar_gen) == g) {}
+   }
+   __syncthreads();
+ }
+@@ -61,69 +64,121 @@ __device__ int find_bin(const int* hist, int k, int* sm, int* above) {
+   *above = s_above; return s_b;
+ }
+ 
+-template <class KT> __global__ void __launch_bounds__(FT, 2) quest_kernel(void* ws, const float* Q, KT K, KT V, const __half* mask,
++
++__device__ __forceinline__ State* S_(void* ws) { return reinterpret_cast<State*>(ws); }
++__device__ __forceinline__ int& ROWQ(void* ws, int i) { return QB(ws)[i >> 5].rows[i & 31]; }
++__device__ __forceinline__ void dot6(const float* qsm, int lane, const float (&kk)[8], float (&s)[G]) {
++#pragma unroll
++  for (int g = 0; g < G; ++g) {
++    const float4 a0 = *reinterpret_cast<const float4*>(&qsm[g * D + lane * 8]), a1 = *reinterpret_cast<const float4*>(&qsm[g * D + lane * 8 + 4]);
++    s[g] = a0.x * kk[0] + a0.y * kk[1] + a0.z * kk[2] + a0.w * kk[3] + a1.x * kk[4] + a1.y * kk[5] + a1.z * kk[6] + a1.w * kk[7]; }
++}
++__device__ __forceinline__ void row_update2(const float* qsm, int lane, const float (&ka)[8], const float (&va)[8], float ma,
++                                            const float (&kb)[8], const float (&vb)[8], float mb, float (&m)[G], float (&l)[G], float (&acc)[G][8]) {
++  float sa[G], sb[G]; dot6(qsm, lane, ka, sa); dot6(qsm, lane, kb, sb);
++#pragma unroll
++  for (int o = 16; o; o >>= 1)
++#pragma unroll
++    for (int g = 0; g < G; ++g) { sa[g] += __shfl_xor_sync(0xffffffffu, sa[g], o); sb[g] += __shfl_xor_sync(0xffffffffu, sb[g], o); }
++#pragma unroll
++  for (int g = 0; g < G; ++g) {
++    const float xa = sa[g] + ma, xb = sb[g] + mb, mn = fmaxf(m[g], fmaxf(xa, xb));
++    if (mn == -INFINITY) continue;
++    const float corr = __expf(m[g] - mn), pa = __expf(xa - mn), pb = __expf(xb - mn);
++    l[g] = l[g] * corr + pa + pb; m[g] = mn;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) acc[g][k] = acc[g][k] * corr + pa * va[k] + pb * vb[k];
++  }
++}
++// Batched Quest step (build = 1: summarize all full pages and return).
++template <class KT>
++__global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_seq, const float* Q, KT K, KT V, const __half* mask0, size_t mstride,
+                                                       int n_kv, int KP, int W, int U, float scale, float* out, int build) {
+   extern __shared__ float smem[];
+-  __shared__ float red[32]; __shared__ int smi[32]; __shared__ int s_chunk, s_need, s_wcut;
+-  State* st = reinterpret_cast<State*>(ws); const unsigned NB = gridDim.x; const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+-  stamp(st, 0);
+-  // ---- phase 0: valid counts, hi, window cutoff, update decision
+-  const int span = (n_kv + NB - 1) / NB; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
+-  { int cnt = 0, mx = -1;
++  __shared__ float red[32]; __shared__ int smi[32];
++  __shared__ int s_tot[MAXSEQ], s_hi[MAXSEQ], s_wcut[MAXSEQ], s_nidx[MAXSEQ], s_due[MAXSEQ];
++  State* st0 = S_(wsa[0]); const unsigned NB = gridDim.x; const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
++  stamp(st0, 0);
++  const int span = (n_kv + NB - 1) / NB;
++  // ---- phase 0: per-sequence valid counts of this block's range
++  for (int sq = 0; sq < n_seq; ++sq) {
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
++    int cnt = 0, mx = -1;
+     for (int c = b * span + tid; c < min(n_kv, (b + 1) * span); c += FT) if (VALID(mask, c)) { ++cnt; mx = max(mx, c); }
+     const float tc = block_red((float)cnt, red, false), tm = block_red((float)mx, red, true);
+-    if (tid == 0) { chc[b] = (int)tc; chm[b] = (int)tm; } }
+-  const int n_idx0 = build ? 0 : __ldcg(&st->n_indexed);
+-  grid_barrier(st, NB);
+-  int tot = 0, hi = 0;
+-  for (int i = tid; i < (int)NB; i += FT) { tot += __ldcg(&chc[i]); hi = max(hi, __ldcg(&chm[i]) + 1); }
+-  tot = (int)block_red((float)tot, red, false); hi = (int)block_red((float)hi, red, true);
+-  if (tid == 0) { int acc = 0, i = NB - 1; for (; i >= 0; --i) { const int c_ = __ldcg(&chc[i]); if (acc + c_ >= W) break; acc += c_; } s_chunk = i; s_need = W - acc; s_wcut = 0; }
+-  __syncthreads();
+-  if (s_chunk >= 0) {
+-    const int r0 = s_chunk * span, r1 = min(n_kv, r0 + span), per = (r1 - r0 + FT - 1) / FT, g0 = r0 + (FT - 1 - tid) * per;
+-    int v = 0; for (int c = g0; c < min(r1, g0 + per); ++c) if (c >= r0 && VALID(mask, c)) ++v;
+-    int t2; const int pre = block_scan_excl(v, smi, t2);
+-    if (pre < s_need && pre + v >= s_need) { int need = s_need - pre;
+-      for (int c = min(r1, g0 + per) - 1; c >= g0; --c) if (c >= r0 && VALID(mask, c)) { if (--need == 0) { s_wcut = c; break; } } }
+-    __syncthreads();
++    if (tid == 0) { chc[b] = (int)tc; chm[b] = (int)tm; }
++    if (b == 0 && tid == 0) S_(ws)->n_rows = 0;
+   }
+-  const int wcut = s_wcut, tgt = (hi / PG) * PG, due = (tgt - n_idx0 >= max(U, 1)) ? 1 : 0;
+-  if (b == 0 && tid == 0) { st->n_valid = tot; st->hi = hi; st->wcut = wcut; st->due = due; st->n_rows = 0; }
+-  stamp(st, 1);
+-  // ---- phase 1 (rare): summarize pages [n_idx0/16, tgt/16), block per page, thread per dim
+-  int n_idx = n_idx0;
+-  if (due) {
+-    for (int p = n_idx0 / PG + b; p < tgt / PG; p += NB) {
++  grid_barrier(st0, NB);
++  // ---- status per sequence (warp per sequence)
++  for (int sq = w; sq < n_seq; sq += NWARP) {
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
++    int tot = 0, hi = 0;
++    for (int i = lane; i < (int)NB; i += 32) { tot += __ldcg(&chc[i]); hi = max(hi, __ldcg(&chm[i]) + 1); }
++    for (int o = 16; o; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
++    int need = W, chunk = -1;
++    for (int top = NB - 1; top >= 0 && chunk < 0; top -= 32) {
++      const int i = top - lane; const int c_ = i >= 0 ? __ldcg(&chc[i]) : 0;
++      int incl = c_; for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
++      const unsigned hit = __ballot_sync(0xffffffffu, i >= 0 && incl >= need);
++      if (hit) { const int L = __ffs(hit) - 1; chunk = top - L; need -= __shfl_sync(0xffffffffu, incl - c_, L); }
++      else need -= __shfl_sync(0xffffffffu, incl, 31);
++    }
++    int wcut = 0;
++    if (chunk >= 0) {
++      const int r0 = chunk * span, r1 = min(n_kv, r0 + span);
++      for (int top = r1 - 1; top >= r0; top -= 256) {
++        const int hi8 = top - 8 * lane; unsigned vb = 0;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) { const int c = hi8 - k; if (c >= r0 && VALID(mask, c)) vb |= 1u << k; }
++        const int v = __popc(vb); int incl = v;
++        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
++        const unsigned hit = __ballot_sync(0xffffffffu, incl >= need);
++        if (hit) { const int L = __ffs(hit) - 1; const int nd = need - __shfl_sync(0xffffffffu, incl - v, L); const unsigned vbL = __shfl_sync(0xffffffffu, vb, L);
++          unsigned x = vbL; for (int k = 1; k < nd; ++k) x &= x - 1; wcut = top - 8 * L - (__ffs(x) - 1); break; }
++        need -= __shfl_sync(0xffffffffu, incl, 31);
++      }
++    }
++    if (lane == 0) { const int ni = build ? 0 : __ldcg(&st->n_indexed), tgt = (hi / PG) * PG;
++      s_tot[sq] = tot; s_hi[sq] = hi; s_wcut[sq] = wcut; s_nidx[sq] = ni; s_due[sq] = (tgt - ni >= max(U, 1)) ? 1 : 0; }
++  }
++  __syncthreads();
++  if (b == 0 && tid < n_seq) { State* st = S_(wsa[tid]); st->n_valid = s_tot[tid]; st->hi = s_hi[tid]; st->wcut = s_wcut[tid]; st->due = s_due[tid]; }
++  stamp(st0, 1);
++  // ---- (rare) summarize newly completed pages of due sequences
++  bool anydue = false;
++  for (int sq = 0; sq < n_seq; ++sq) {
++    if (!s_due[sq]) continue;
++    anydue = true;
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; const int tgt = (s_hi[sq] / PG) * PG;
++    for (int p = s_nidx[sq] / PG + b; p < tgt / PG; p += NB) {
+       float mx = -INFINITY, mn = INFINITY; bool any = false;
+       for (int k = 0; k < PG; ++k) { const int c = p * PG + k; if (VALID(mask, c)) { const float v = K.at(c, tid); mx = fmaxf(mx, v); mn = fminf(mn, v); any = true; } }
+-      QBlk& q = QB(ws)[p >> 1];
+-      q.c[p & 1][tid] = __float2half(any ? 0.5f * (mx + mn) : 0.f); q.h[p & 1][tid] = __float2half(any ? 0.5f * (mx - mn) : 0.f);
+-      if (tid == 0) { if (any) atomicOr(&q.pv, 1u << (p & 1)); else atomicAnd(&q.pv, ~(1u << (p & 1))); }
++      QBlk& qq = QB(ws)[p >> 1];
++      qq.c[p & 1][tid] = __float2half(any ? 0.5f * (mx + mn) : 0.f); qq.h[p & 1][tid] = __float2half(any ? 0.5f * (mx - mn) : 0.f);
++      if (tid == 0) { if (any) atomicOr(&qq.pv, 1u << (p & 1)); else atomicAnd(&qq.pv, ~(1u << (p & 1))); }
+     }
+-    n_idx = tgt;
+-    if (b == 0 && tid == 0) { st->n_indexed = tgt; st->due = 0; }
+-    grid_barrier(st, NB);
+-  }
+-  if (build) { stamp(st, 7); return; }
+-  stamp(st, 2);
+-  const int npg = n_idx / PG;
+-  // ---- phase 2: page scores for the 6 heads, warp per page, one 1-KB read per page
+-  {
+-    float* qs = smem;                                    // [6][256] q, then [6][256] |q|
+-    for (int x = tid; x < G * D; x += FT) { const float v = Q[x]; qs[x] = v; qs[G * D + x] = fabsf(v); }
+     __syncthreads();
+-    constexpr int R = 2;                                  // 2 pages in flight per warp; q for this lane's 8 dims in registers
++    if (tid == 0) s_nidx[sq] = tgt;
++    if (b == 0 && tid == 0) { S_(ws)->n_indexed = tgt; S_(ws)->due = 0; }
++  }
++  if (anydue) grid_barrier(st0, NB);
++  if (build) return;
++  stamp(st0, 2);
++  // ---- phase 2: page scores, warp per page, 2 pages in flight, q for this lane's 8 dims in registers
++  for (int sq = 0; sq < n_seq; ++sq) {
++    void* ws = wsa[sq]; const int npg = s_nidx[sq] / PG;
+     float qr[G][8];
+ #pragma unroll
+     for (int g = 0; g < G; ++g)
+ #pragma unroll
+-      for (int k = 0; k < 8; ++k) qr[g][k] = qs[g * D + lane * 8 + k];
+-    for (int p0 = (b * (FT / 32) + w) * R; p0 < npg; p0 += NB * (FT / 32) * R) {
++      for (int k = 0; k < 8; ++k) qr[g][k] = Q[((size_t)sq * G + g) * D + lane * 8 + k];
++    constexpr int R = 2;
++    for (int p0 = (b * NWARP + w) * R; p0 < npg; p0 += NB * NWARP * R) {
+       uint4 cu[R], hu[R]; unsigned pv[R];
+ #pragma unroll
+-      for (int r = 0; r < R; ++r) { const int p = min(p0 + r, npg - 1); const QBlk& q = QB(ws)[p >> 1];
+-        cu[r] = *reinterpret_cast<const uint4*>(&q.c[p & 1][lane * 8]); hu[r] = *reinterpret_cast<const uint4*>(&q.h[p & 1][lane * 8]); pv[r] = __ldcg(&q.pv); }
++      for (int r = 0; r < R; ++r) { const int p = min(p0 + r, npg - 1); const QBlk& qq = QB(ws)[p >> 1];
++        cu[r] = *reinterpret_cast<const uint4*>(&qq.c[p & 1][lane * 8]); hu[r] = *reinterpret_cast<const uint4*>(&qq.h[p & 1][lane * 8]); pv[r] = __ldcg(&qq.pv); }
+ #pragma unroll
+       for (int r = 0; r < R; ++r) {
+         const int p = p0 + r; if (p >= npg) break;
+@@ -132,21 +187,20 @@ template <class KT> __global__ void __launch_bounds__(FT, 2) quest_kernel(void*
+ #pragma unroll
+         for (int k = 0; k < 4; ++k) { const float2 cf = __half22float2(c2[k]), hf = __half22float2(h2[k]);
+ #pragma unroll
+-          for (int g = 0; g < G; ++g) { const float a0 = qr[g][2 * k], a1 = qr[g][2 * k + 1];
+-            s[g] += a0 * cf.x + a1 * cf.y + fabsf(a0) * hf.x + fabsf(a1) * hf.y; } }
+-        const bool ok = (pv[r] >> (p & 1)) & 1u; QBlk& q = QB(ws)[p >> 1];
++          for (int g = 0; g < G; ++g) { const float a0 = qr[g][2 * k], a1 = qr[g][2 * k + 1]; s[g] += a0 * cf.x + a1 * cf.y + fabsf(a0) * hf.x + fabsf(a1) * hf.y; } }
++        const bool ok = (pv[r] >> (p & 1)) & 1u; QBlk& qq = QB(ws)[p >> 1];
+ #pragma unroll
+-        for (int g = 0; g < G; ++g) { const float v = warp_sum(s[g]); if (lane == 0) q.sc[g][p & 1] = ok ? v : -INFINITY; }
++        for (int g = 0; g < G; ++g) { const float v = warp_sum(s[g]); if (lane == 0) qq.sc[g][p & 1] = ok ? v : -INFINITY; }
+       }
+     }
+   }
+-  grid_barrier(st, NB);
+-  stamp(st, 3);
+-  // ---- phase 3: per head (block g < 6) two-pass radix select of the top KP pages, mark their cells
+-  if (b < G && npg > 0) {
+-    const int g = b; int* hist = reinterpret_cast<int*>(smem);
+-    QBlk* qb = QB(ws);
+-    unsigned T = 0;
++  grid_barrier(st0, NB);
++  // ---- phase 3: (seq, head) tasks: 2-pass radix select of the top KP pages, mark their cells
++  for (int task = b; task < n_seq * G; task += NB) {
++    const int sq = task / G, g = task % G; void* ws = wsa[sq]; const int npg = s_nidx[sq] / PG;
++    if (npg <= 0) continue;
++    int* hist = reinterpret_cast<int*>(smem); QBlk* qb = QB(ws); unsigned T = 0;
++    __syncthreads();
+     if (npg > KP) {
+       for (int i = tid; i < NBIN; i += FT) hist[i] = 0;
+       __syncthreads();
+@@ -165,11 +219,12 @@ template <class KT> __global__ void __launch_bounds__(FT, 2) quest_kernel(void*
+       if (v != -INFINITY && okey(v) >= T) atomicOr(&qb[p >> 1].bits, 0xFFFFu << (16 * (p & 1)));
+     }
+   }
+-  grid_barrier(st, NB);
+-  stamp(st, 4);
+-  // ---- phase 4: compaction (bits | valid cells >= min(n_indexed, wcut)), clears bits
+-  {
+-    const int NW = (n_kv + 31) / 32, wlo = min(n_idx, wcut);
++  grid_barrier(st0, NB);
++  stamp(st0, 3);
++  // ---- phase 4: compaction per sequence (bits | valid cells >= min(n_indexed, wcut)), clears bits
++  for (int sq = 0; sq < n_seq; ++sq) {
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws);
++    const int NW = (n_kv + 31) / 32, wlo = min(s_nidx[sq], s_wcut[sq]);
+     for (int j0 = b * FT; j0 < NW; j0 += NB * FT) {
+       const int j = j0 + tid; unsigned word = 0;
+       if (j < NW) {
+@@ -186,102 +241,136 @@ template <class KT> __global__ void __launch_bounds__(FT, 2) quest_kernel(void*
+       int base = 0; if (lane == 31) base = atomicAdd(&st->n_rows, incl);
+       base = __shfl_sync(0xffffffffu, base, 31);
+       int pos = base + incl - cnt;
+-      while (word) { const int bp = __ffs(word) - 1; QB(ws)[pos >> 5].rows[pos & 31] = j * 32 + bp; ++pos; word &= word - 1; }
++      while (word) { const int bp = __ffs(word) - 1; ROWQ(ws, pos++) = j * 32 + bp; word &= word - 1; }
+     }
+   }
+-  grid_barrier(st, NB);
+-  stamp(st, 5);
+-  // ---- phase 5: split-K attention
+-  {
+-    float* qs = smem; float* sc = qs + G * D; int* rr = reinterpret_cast<int*>(sc + G * CH);
+-    for (int x = tid; x < G * D; x += FT) qs[x] = Q[x];
+-    float m[G], l[G], acc[G];
+-#pragma unroll
+-    for (int g = 0; g < G; ++g) { m[g] = -INFINITY; l[g] = 0.f; acc[g] = 0.f; }
++  grid_barrier(st0, NB);
++  stamp(st0, 4);
++  // ---- phase 5: attention (same implementation as imi_step_batch)
++  const int bps = n_seq <= (int)NB ? (int)NB / n_seq : 1;
++  for (int sq = (n_seq <= (int)NB ? b / bps : b); sq < n_seq && (n_seq > (int)NB || b < n_seq * bps); sq += (n_seq <= (int)NB ? n_seq : (int)NB)) {
++    const int lb = n_seq <= (int)NB ? b % bps : 0;
++    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws);
++    float* qsm = smem; float* mbuf = qsm + G * D; float* mml = mbuf + 4 * G * D;
+     __syncthreads();
+-    const int nr = __ldcg(&st->n_rows), chs = min(CH, max(8, (nr + (int)NB - 1) / (int)NB)), nch = (nr + chs - 1) / chs;
+-    for (int t = b; t < nch; t += NB) {
+-      const int r0 = t * chs, n = min(chs, nr - r0);
+-      for (int j = tid; j < n; j += FT) rr[j] = __ldcg(&QB(ws)[(r0 + j) >> 5].rows[(r0 + j) & 31]);
+-      __syncthreads();
+-      for (int j = w; j < n; j += FT / 32) {
+-        float s[G] = {0, 0, 0, 0, 0, 0};
+-        for (int x = lane; x < D / 2; x += 32) { const float2 f = K.pair(rr[j], x);
++    for (int x = tid; x < G * D; x += FT) qsm[x] = Q[(size_t)sq * G * D + x] * scale;
++    __syncthreads();
++    float m[G], l[G], acc[G][8];
+ #pragma unroll
+-          for (int g = 0; g < G; ++g) s[g] += qs[g * D + 2 * x] * f.x + qs[g * D + 2 * x + 1] * f.y; }
+-        const float mk = __half2float(mask[rr[j]]);
++    for (int g = 0; g < G; ++g) { m[g] = -INFINITY; l[g] = 0.f;
+ #pragma unroll
+-        for (int g = 0; g < G; ++g) { const float v = warp_sum(s[g]); if (lane == 0) sc[g * CH + j] = v * scale + mk; }
++      for (int k = 0; k < 8; ++k) acc[g][k] = 0.f; }
++    const int nr = __ldcg(&st->n_rows), NWT = bps * NWARP, gw = w * bps + lb;
++    const int per = (nr + NWT - 1) / NWT, r0 = min(nr, gw * per), r1 = min(nr, r0 + per);
++    for (int jb = r0; jb < r1; jb += 32) {
++      const int myrow = jb + lane < r1 ? __ldcg(&ROWQ(ws, jb + lane)) : 0, nb_ = min(32, r1 - jb);
++      for (int jj = 0; jj < nb_; jj += 2) {
++        const bool hb = jj + 1 < nb_;
++        const int ra = __shfl_sync(0xffffffffu, myrow, jj), rb = __shfl_sync(0xffffffffu, myrow, hb ? jj + 1 : jj);
++        float ka[8], kb[8], va[8], vb[8];
++        K.oct(ra, lane, ka); K.oct(rb, lane, kb); V.oct(ra, lane, va); V.oct(rb, lane, vb);
++        row_update2(qsm, lane, ka, va, __half2float(mask[ra]), kb, vb, hb ? __half2float(mask[rb]) : -INFINITY, m, l, acc);
+       }
+-      __syncthreads();
++    }
++    for (int half = 4; half >= 1; half >>= 1) {
++      if (w >= half && w < 2 * half) {
++        float* bf = mbuf + (w - half) * G * D; float* bm = mml + (w - half) * G * 2;
+ #pragma unroll
+-      for (int g = 0; g < G; ++g) {
+-        float cm = -INFINITY; for (int j = tid; j < n; j += FT) cm = fmaxf(cm, sc[g * CH + j]);
+-        cm = block_red(cm, red, true);
+-        const float mn = fmaxf(m[g], cm);
+-        if (mn == -INFINITY) { for (int j = tid; j < n; j += FT) sc[g * CH + j] = 0.f; continue; }
+-        const float corr = __expf(m[g] - mn); float su = 0.f;
+-        for (int j = tid; j < n; j += FT) { const float e = __expf(sc[g * CH + j] - mn); sc[g * CH + j] = e; su += e; }
+-        su = block_red(su, red, false);
+-        l[g] = l[g] * corr + su; acc[g] *= corr; m[g] = mn;
++        for (int g = 0; g < G; ++g) {
++          *reinterpret_cast<float4*>(&bf[g * D + lane * 8]) = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
++          *reinterpret_cast<float4*>(&bf[g * D + lane * 8 + 4]) = make_float4(acc[g][4], acc[g][5], acc[g][6], acc[g][7]);
++          if (lane == 0) { bm[g * 2] = m[g]; bm[g * 2 + 1] = l[g]; }
++        }
+       }
+       __syncthreads();
+-      for (int j = 0; j < n; ++j) { const float v0 = V.at(rr[j], tid);
++      if (w < half) {
++        const float* bf = mbuf + w * G * D; const float* bm = mml + w * G * 2;
+ #pragma unroll
+-        for (int g = 0; g < G; ++g) acc[g] += sc[g * CH + j] * v0; }
++        for (int g = 0; g < G; ++g) {
++          const float mo = bm[g * 2], lo2 = bm[g * 2 + 1], mn = fmaxf(m[g], mo);
++          if (mn == -INFINITY) continue;
++          const float ca = __expf(m[g] - mn), cb = __expf(mo - mn);
++          const float4 u0 = *reinterpret_cast<const float4*>(&bf[g * D + lane * 8]), u1 = *reinterpret_cast<const float4*>(&bf[g * D + lane * 8 + 4]);
++          const float o8[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
++#pragma unroll
++          for (int k = 0; k < 8; ++k) acc[g][k] = acc[g][k] * ca + o8[k] * cb;
++          l[g] = l[g] * ca + lo2 * cb; m[g] = mn;
++        }
++      }
+       __syncthreads();
+     }
+-    float* pm = P<float>(ws, O_PM); float* pl = P<float>(ws, O_PL); float* pacc = P<float>(ws, O_PACC);
++    if (w == 0) {
++      float* pm = P<float>(ws, O_PM); float* pl = P<float>(ws, O_PL); float* pacc = P<float>(ws, O_PACC);
+ #pragma unroll
+-    for (int g = 0; g < G; ++g) { pacc[((size_t)g * NB + b) * D + tid] = acc[g]; if (tid == 0) { pm[g * NB + b] = m[g]; pl[g * NB + b] = l[g]; } }
++      for (int g = 0; g < G; ++g) {
++        float* dst = pacc + ((size_t)g * bps + lb) * D + lane * 8;
++        *reinterpret_cast<float4*>(dst) = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
++        *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[g][4], acc[g][5], acc[g][6], acc[g][7]);
++        if (lane == 0) { pm[g * bps + lb] = m[g]; pl[g * bps + lb] = l[g]; }
++      }
++    }
+   }
+-  grid_barrier(st, NB);
+-  stamp(st, 6);
+-  // ---- phase 6: combine, warp per output element
+-  {
++  grid_barrier(st0, NB);
++  stamp(st0, 5);
++  // ---- phase 6: combine, warp per (sequence, output)
++  for (int o = b * NWARP + w; o < n_seq * G * D; o += NB * NWARP) {
++    const int sq = o / (G * D), g = (o / D) % G, c = o % D; void* ws = wsa[sq];
+     const float* pm = P<float>(ws, O_PM); const float* pl = P<float>(ws, O_PL); const float* pacc = P<float>(ws, O_PACC);
+-    for (int o = b * (FT / 32) + w; o < G * D; o += NB * (FT / 32)) {
+-      const int g = o / D, c = o % D;
+-      float Mx = -INFINITY; for (unsigned i = lane; i < NB; i += 32) Mx = fmaxf(Mx, __ldcg(&pm[g * NB + i]));
+-      for (int k = 16; k; k >>= 1) Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, k));
+-      float num = 0.f, den = 0.f;
+-      for (unsigned i = lane; i < NB; i += 32) { const float mi = __ldcg(&pm[g * NB + i]); if (mi == -INFINITY) continue;
+-        const float wt = __expf(mi - Mx); num += wt * __ldcg(&pacc[((size_t)g * NB + i) * D + c]); den += wt * __ldcg(&pl[g * NB + i]); }
+-      num = warp_sum(num); den = warp_sum(den);
+-      if (lane == 0) out[o] = den > 0.f ? num / den : 0.f;
+-    }
++    float mi[8], li[8], ai[8];
++#pragma unroll
++    for (int k = 0; k < 8; ++k) { const int i = lane + 32 * k; const bool ok = i < bps;
++      mi[k] = ok ? __ldcg(&pm[g * bps + i]) : -INFINITY; li[k] = ok ? __ldcg(&pl[g * bps + i]) : 0.f; ai[k] = ok ? __ldcg(&pacc[((size_t)g * bps + i) * D + c]) : 0.f; }
++    float Mx = -INFINITY;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) Mx = fmaxf(Mx, mi[k]);
++    for (int k = 16; k; k >>= 1) Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, k));
++    float num = 0.f, den = 0.f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) if (mi[k] != -INFINITY) { const float wt = __expf(mi[k] - Mx); num += wt * ai[k]; den += wt * li[k]; }
++    num = warp_sum(num); den = warp_sum(den);
++    if (lane == 0) out[o] = den > 0.f ? num / den : 0.f;
+   }
+-  stamp(st, 7);
++  stamp(st0, 6);
+ }
+-constexpr size_t SMEM = (size_t)(2 * G * D) * 4 > (size_t)(G * D + G * CH + CH) * 4 ? (size_t)(2 * G * D) * 4 : (size_t)(G * D + G * CH + CH) * 4;
++constexpr size_t SMEM = (size_t)(5 * G * D + 4 * G * 2) * 4;
+ static_assert(SMEM >= NBIN * 4, "hist fits");
+ int g_blocks = 0;
++__global__ void qset_self_kernel(void* ws) { reinterpret_cast<State*>(ws)->self = ws; }
+ }  // namespace
+ extern "C" size_t quest_index_bytes(int n_max) { return O_QB + al((size_t)((n_max + 31) / 32) * sizeof(QBlk)); }
+ extern "C" int quest_fused_blocks() {
+-  if (!g_blocks) { int dev, sms, occ; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-    int o2; cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, quest_kernel<KVF16>, FT, SMEM); cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, quest_kernel<KVQ8>, FT, SMEM); occ = occ < o2 ? occ : o2; g_blocks = sms * (occ < 2 ? occ : 2); if (g_blocks > PBF) g_blocks = PBF; }
++  if (!g_blocks) { int dev, sms, occ, o2; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, quest_kernel<KVF16>, FT, SMEM); cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, quest_kernel<KVQ8>, FT, SMEM);
++    occ = occ < o2 ? occ : o2; g_blocks = sms * (occ < 1 ? occ : 1); if (g_blocks > PBF) g_blocks = PBF; }
+   return g_blocks;
+ }
++static void* const* qself(void* ws) { return reinterpret_cast<void* const*>(reinterpret_cast<char*>(ws) + offsetof(State, self)); }
+ template <class KT> static void qbuild_t(void* ws, KT K, const __half* mask, int n_kv, cudaStream_t s) {
+   cudaMemsetAsync(ws, 0, sizeof(State), s);
+   cudaMemsetAsync(reinterpret_cast<char*>(ws) + O_QB, 0, (size_t)((n_kv + 31) / 32) * sizeof(QBlk), s);
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws, nullptr, K, K, mask, n_kv, 1, 1, 1, 1.f, nullptr, 1);
++  qset_self_kernel<<<1, 1, 0, s>>>(ws);
++  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, nullptr, K, K, mask, 0, n_kv, 1, 1, 1, 1.f, nullptr, 1);
+ }
+ extern "C" void quest_build(void* ws, const __half* K, const __half* mask, int n_kv, cudaStream_t s) { qbuild_t(ws, KVF16{K}, mask, n_kv, s); }
+ extern "C" void quest_build_q8(void* ws, const void* K, const __half* mask, int n_kv, cudaStream_t s) { qbuild_t(ws, KVQ8{(const q8_0_blk*)K}, mask, n_kv, s); }
+ extern "C" void quest_step(void* ws, const float* Q, int n_seq, const __half* K, const __half* V, const __half* mask, int n_kv,
+                            int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  (void)n_seq;
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws, Q, KVF16{K}, KVF16{V}, mask, n_kv, pages, W, U, scale, out, 0);
++  (void)n_seq; quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVF16{K}, KVF16{V}, mask, 0, n_kv, pages, W, U, scale, out, 0);
+ }
+ extern "C" void quest_step_q8(void* ws, const float* Q, int n_seq, const void* K, const void* V, const __half* mask, int n_kv,
+                               int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  (void)n_seq;
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, n_kv, pages, W, U, scale, out, 0);
++  (void)n_seq; quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, 0, n_kv, pages, W, U, scale, out, 0);
++}
++extern "C" void quest_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __half* K, const __half* V, const __half* mask,
++                                 size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s) {
++  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVF16{K}, KVF16{V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0);
++}
++extern "C" void quest_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
++                                    size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s) {
++  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0);
+ }
+ extern "C" void quest_debug_state(const void* ws, int out6[6]) { cudaMemcpy(out6, ws, 6 * sizeof(int), cudaMemcpyDeviceToHost); }
+-extern "C" void quest_debug_timing(const void* ws, double out_us[8]) {
++extern "C" void quest_debug_timing(const void* ws, double out_us[8]) {   // {status, update, score+select, compact, attention, combine, -, -}
+   State st; cudaMemcpy(&st, ws, sizeof(State), cudaMemcpyDeviceToHost);
+-  for (int i = 0; i < 8; ++i) out_us[i] = st.tstamp[i + 1] >= st.tstamp[i] ? (st.tstamp[i + 1] - st.tstamp[i]) * 1e-3 : 0.0;
++  for (int i = 0; i < 8; ++i) out_us[i] = i < 6 && st.tstamp[i + 1] >= st.tstamp[i] ? (st.tstamp[i + 1] - st.tstamp[i]) * 1e-3 : 0.0;
+ }
+diff --git a/ggml/src/ggml-cuda/quest-lib.h b/ggml/src/ggml-cuda/quest-lib.h
+index 318fa8b8b..b020fe523 100644
+--- a/ggml/src/ggml-cuda/quest-lib.h
++++ b/ggml/src/ggml-cuda/quest-lib.h
+@@ -20,9 +20,14 @@ void quest_step(void* ws, const float* Q, int n_seq, const __half* K, const __ha
+ void quest_build_q8(void* ws, const void* K, const __half* mask, int n_kv, cudaStream_t s);
+ void quest_step_q8(void* ws, const float* Q, int n_seq, const void* K, const void* V, const __half* mask, int n_kv,
+                    int pages, int W, int U, float scale, float* out, cudaStream_t s);
++// Batched step, same contract as imi_step_batch (device array of per-sequence workspaces, shared K/V, mask rows).
++void quest_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __half* K, const __half* V, const __half* mask,
++                      size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s);
++void quest_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
++                         size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s);
+ int quest_fused_blocks(void);
+ void quest_debug_state(const void* ws, int out6[6]);        // {n_indexed, hi, n_valid, wcut, due, n_rows}
+-void quest_debug_timing(const void* ws, double out_us[8]);  // {status, update, score, select, compact, attn, combine, -}
++void quest_debug_timing(const void* ws, double out_us[8]);  // {status, update, score+select, compact, attention, combine, -, -}
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.43.0
+

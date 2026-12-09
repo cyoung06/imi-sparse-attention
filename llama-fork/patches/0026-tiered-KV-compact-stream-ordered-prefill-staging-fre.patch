@@ -1,0 +1,183 @@
+From bc5562fb2c27d284e0dc2f75b12bae49d6298c0b Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 20:38:38 +0000
+Subject: [PATCH 26/36] tiered KV: compact stream-ordered prefill staging
+ (freed after use); allreduce RS: GGML_CUDA_AR_RS_F32 for bit-exact results
+ (default bf16: +0.06% PPL, np64 712 vs 591 tok/s)
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 73 ++++++++++++++++++++++++---------
+ ggml/src/ggml-cuda/fattn.cu     | 29 +++++++++----
+ 2 files changed, 75 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index efb1fa891..2a3e6341c 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -233,7 +233,7 @@ static __global__ void __launch_bounds__(256) ggml_cuda_ar_kernel(
+ // Per-rank PCIe traffic: write 1.25x, read 1.5x of the buffer (vs write 1x, read 3x for ggml_cuda_ar_kernel).
+ // Every element of the result is produced by exactly one rank and rounded to T_wire => bit-identical on all ranks.
+ // Block b touches the same vector stripe in all phases, so per-block arrival tokens are sufficient.
+-template <typename T_dst, typename T_wire>
++template <typename T_dst, typename T_wire, bool RES_F32>
+ static __global__ void __launch_bounds__(256) ggml_cuda_ar_rs_kernel(
+         const T_dst  *                sendbuf,
+         T_dst        *                recvbuf,
+@@ -257,6 +257,8 @@ static __global__ void __launch_bounds__(256) ggml_cuda_ar_rs_kernel(
+     const int per       = (count_vec + n - 1) / n;
+ 
+     T_wire * host_mine = peers.host[rank];
++    // results are published in f32 (same values as the classic kernel's f32 sum => numerically identical)
++    float * res_mine = reinterpret_cast<float *>(reinterpret_cast<char *>(host_mine) + (size_t) count * sizeof(T_wire));
+ 
+     // Phase 1
+     for (int i = gtid; i < count_vec; i += gnt) {
+@@ -315,15 +317,26 @@ static __global__ void __launch_bounds__(256) ggml_cuda_ar_rs_kernel(
+                 }
+             }
+         }
+-        T_wire res[ELEMS_PER_VEC];
++        if constexpr (RES_F32) {
+ #pragma unroll
+-        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+-            res[k] = ggml_cuda_cast<T_wire>(acc[k]);
+-        }
+-        ggml_cuda_memcpy_1<sizeof(res)>(&host_mine[count + off], res);
++            for (int k = 0; k < ELEMS_PER_VEC; k += 4) {
++                *reinterpret_cast<float4 *>(&res_mine[off + k]) = make_float4(acc[k], acc[k + 1], acc[k + 2], acc[k + 3]);
++            }
+ #pragma unroll
+-        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+-            recvbuf[off + k] = ggml_cuda_cast<T_dst>(ggml_cuda_cast<float>(res[k]));
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc[k]);
++            }
++        } else {
++            T_wire res[ELEMS_PER_VEC];
++#pragma unroll
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                res[k] = ggml_cuda_cast<T_wire>(acc[k]);
++            }
++            ggml_cuda_memcpy_1<sizeof(res)>(&host_mine[count + off], res);
++#pragma unroll
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                recvbuf[off + k] = ggml_cuda_cast<T_dst>(ggml_cuda_cast<float>(res[k]));
++            }
+         }
+     }
+     // tail: every rank sums the published tail itself (identical order on all ranks)
+@@ -359,11 +372,27 @@ static __global__ void __launch_bounds__(256) ggml_cuda_ar_rs_kernel(
+         }
+         const int owner = i / per;
+         const int off = i * ELEMS_PER_VEC;
+-        T_wire w[ELEMS_PER_VEC];
+-        ggml_cuda_memcpy_1<sizeof(w)>(w, &peers.host[owner][count + off]);
++        if constexpr (!RES_F32) {
++            T_wire w[ELEMS_PER_VEC];
++            ggml_cuda_memcpy_1<sizeof(w)>(w, &peers.host[owner][count + off]);
+ #pragma unroll
+-        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+-            recvbuf[off + k] = ggml_cuda_cast<T_dst>(ggml_cuda_cast<float>(w[k]));
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                recvbuf[off + k] = ggml_cuda_cast<T_dst>(ggml_cuda_cast<float>(w[k]));
++            }
++            continue;
++        }
++        const float * res_o = reinterpret_cast<const float *>(reinterpret_cast<const char *>(peers.host[owner]) + (size_t) count * sizeof(T_wire));
++        float4 w[ELEMS_PER_VEC / 4];
++#pragma unroll
++        for (int k = 0; k < ELEMS_PER_VEC / 4; ++k) {
++            w[k] = *reinterpret_cast<const float4 *>(&res_o[off + 4 * k]);
++        }
++#pragma unroll
++        for (int k = 0; k < ELEMS_PER_VEC / 4; ++k) {
++            recvbuf[off + 4 * k + 0] = ggml_cuda_cast<T_dst>(w[k].x);
++            recvbuf[off + 4 * k + 1] = ggml_cuda_cast<T_dst>(w[k].y);
++            recvbuf[off + 4 * k + 2] = ggml_cuda_cast<T_dst>(w[k].z);
++            recvbuf[off + 4 * k + 3] = ggml_cuda_cast<T_dst>(w[k].w);
+         }
+     }
+     if (bid == 0 && tid < count - tail) {
+@@ -1079,6 +1108,8 @@ bool ggml_cuda_ar_allreduce(
+             const bool use_rs = n > 2 && rs_min > 0 && chunk_elems >= rs_min;
+             static const int rs_blocks  = std::min<int>(GGML_CUDA_AR_KERNEL_BLOCKS, (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_BLOCKS", 8));
+             static const int rs_threads = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_THREADS", 256);
++            // GGML_CUDA_AR_RS_F32=1: publish reduced shards in f32 (bit-identical to the classic kernel, ~2x all-gather bytes)
++            static const bool rs_f32 = ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_F32", 0) != 0;
+             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+ 
+             for (int i = 0; i < n; ++i) {
+@@ -1103,13 +1134,17 @@ bool ggml_cuda_ar_allreduce(
+                         peers_tbl.host[r]    = reinterpret_cast<T_wire *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes); \
+                         peers_tbl.arrival[r] = ggml_cuda_ar_arrival_ptr(p, slot, r); \
+                     } \
+-                    if (use_rs && 2 * chunk_elems * sizeof(T_wire) <= p->buf_bytes) { \
+-                        ggml_cuda_ar_rs_kernel<T_dst, T_wire><<<dim3(rs_blocks), dim3(rs_threads), 0, stream>>>( \
+-                            reinterpret_cast<const T_dst *>(data), \
+-                            reinterpret_cast<T_dst *>(data), \
+-                            peers_tbl, i, n, \
+-                            static_cast<int>(chunk_elems), \
+-                            token); \
++                    if (use_rs && chunk_elems * (sizeof(T_wire) + (rs_f32 ? sizeof(float) : sizeof(T_wire))) <= p->buf_bytes && \
++                        (chunk_elems * sizeof(T_wire)) % 16 == 0) { \
++                        if (rs_f32) { \
++                        ggml_cuda_ar_rs_kernel<T_dst, T_wire, true><<<dim3(rs_blocks), dim3(rs_threads), 0, stream>>>( \
++                            reinterpret_cast<const T_dst *>(data), reinterpret_cast<T_dst *>(data), \
++                            peers_tbl, i, n, static_cast<int>(chunk_elems), token); \
++                        } else { \
++                        ggml_cuda_ar_rs_kernel<T_dst, T_wire, false><<<dim3(rs_blocks), dim3(rs_threads), 0, stream>>>( \
++                            reinterpret_cast<const T_dst *>(data), reinterpret_cast<T_dst *>(data), \
++                            peers_tbl, i, n, static_cast<int>(chunk_elems), token); \
++                        } \
+                     } else { \
+                     ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_CLASSIC_BLOCKS), dim3(256), 0, stream>>>( \
+                         reinterpret_cast<const T_dst *>(data), \
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 50244e300..fe096bc89 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -880,20 +880,33 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             is_host = it->second;
+         }
+         if (is_host) {
+-            const size_t kb = ggml_nbytes(K);
+-            const size_t vb = ggml_nbytes(V);
+-            ggml_cuda_pool_alloc<char> kbuf(ctx.pool(), kb);
+-            ggml_cuda_pool_alloc<char> vbuf(ctx.pool(), vb);
+-            CUDA_CHECK(cudaMemcpyAsync(kbuf.get(), K->data, kb, cudaMemcpyDefault, ctx.stream()));
+-            CUDA_CHECK(cudaMemcpyAsync(vbuf.get(), V->data, vb, cudaMemcpyDefault, ctx.stream()));
++            // compact staging: only the n_kv used rows of each stream (K/V views skip the unused stream tail),
++            // in stream-ordered memory that is returned after use (prefill-sized buffers must not stay reserved)
+             ggml_tensor Kc = *K, Vc = *V;
+-            Kc.data = kbuf.get(); Kc.view_src = nullptr; Kc.view_offs = 0;
+-            Vc.data = vbuf.get(); Vc.view_src = nullptr; Vc.view_offs = 0;
++            void * bufs[2] = { nullptr, nullptr };
++            ggml_tensor * src[2] = { K, V };
++            ggml_tensor * cp[2]  = { &Kc, &Vc };
++            for (int t = 0; t < 2; ++t) {
++                const ggml_tensor * x = src[t];
++                GGML_ASSERT(x->ne[2] == 1);
++                const size_t row   = x->nb[1];
++                const size_t width = (size_t) x->ne[1] * row;   // used rows of one stream
++                const size_t n_str = (size_t) x->ne[3];
++                CUDA_CHECK(cudaMallocAsync(&bufs[t], width * n_str, ctx.stream()));
++                CUDA_CHECK(cudaMemcpy2DAsync(bufs[t], width, x->data, x->nb[3] ? x->nb[3] : width, width, n_str,
++                                             cudaMemcpyDefault, ctx.stream()));
++                ggml_tensor * c = cp[t];
++                c->data = bufs[t]; c->view_src = nullptr; c->view_offs = 0;
++                c->nb[2] = width;
++                c->nb[3] = width;
++            }
+             dst->src[1] = &Kc;
+             dst->src[2] = &Vc;
+             ggml_cuda_flash_attn_ext_dense_for_verify(ctx, dst);
+             dst->src[1] = K;
+             dst->src[2] = V;
++            CUDA_CHECK(cudaFreeAsync(bufs[0], ctx.stream()));
++            CUDA_CHECK(cudaFreeAsync(bufs[1], ctx.stream()));
+             return;
+         }
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,77 @@
+From 3cbc2ac09431cf146e3e65a7839afe2e476a0653 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Fri, 20 Nov 2026 21:23:00 +0000
+Subject: [PATCH 30/36] pp-bench: add GGUF stage split script
+
+---
+ tools/pp-bench/split_pp.py | 58 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+ create mode 100644 tools/pp-bench/split_pp.py
+
+diff --git a/tools/pp-bench/split_pp.py b/tools/pp-bench/split_pp.py
+new file mode 100644
+index 000000000..e8cb05e38
+--- /dev/null
++++ b/tools/pp-bench/split_pp.py
+@@ -0,0 +1,58 @@
++# Split a qwen35 GGUF into two pipeline stages.
++#   stage0: token_embd + blk.[0, L/2) + output_norm (no lm_head, no MTP)
++#   stage1: blk.[L/2, L) renumbered to [0, L/2) + output_norm + output + token_embd (loader needs it)
++# block_count is set to L/2 and MTP/nextn blocks are dropped. Weights are copied byte-for-byte.
++import sys, re
++import gguf
++
++src, out0, out1 = sys.argv[1:4]
++r = gguf.GGUFReader(src)
++arch = r.fields[gguf.Keys.General.ARCHITECTURE].contents()
++L = int(r.fields[f"{arch}.block_count"].contents())
++nextn_key = f"{arch}.nextn_predict_layers"
++n_nextn = int(r.fields[nextn_key].contents()) if nextn_key in r.fields else 0
++L_main = L - n_nextn
++H = L_main // 2
++print(f"arch={arch} block_count={L} nextn={n_nextn} main={L_main} split at {H}")
++
++def write(dst, keep):
++    w = gguf.GGUFWriter(dst, arch, endianess=r.endianess)
++    for f in r.fields.values():
++        if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith("GGUF."):
++            continue
++        vt = f.types[0]; st = f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
++        val = f.contents()
++        if f.name == f"{arch}.block_count":
++            val = H
++        elif f.name == nextn_key:
++            val = 0
++        w.add_key_value(f.name, val, vt, sub_type=st)
++    sel = []
++    for t in r.tensors:
++        nn = keep(t.name)
++        if nn is not None:
++            sel.append((nn, t))
++    for nn, t in sel:
++        w.add_tensor_info(nn, tuple(int(x) for x in reversed(t.shape)) if False else None, t.data.dtype, t.data.nbytes, t.tensor_type) if False else None
++    for nn, t in sel:
++        w.add_tensor(nn, t.data, raw_dtype=t.tensor_type)
++    w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(progress=True); w.close()
++    print(dst, len(sel), "tensors")
++
++def keep0(n):
++    m = re.match(r"blk\.(\d+)\.(.*)", n)
++    if m:
++        il = int(m.group(1))
++        return n if il < H else None
++    if n.startswith("output.") : return None
++    return n                     # token_embd, output_norm, others
++
++def keep1(n):
++    m = re.match(r"blk\.(\d+)\.(.*)", n)
++    if m:
++        il = int(m.group(1))
++        return f"blk.{il - H}.{m.group(2)}" if H <= il < L_main else None
++    return n                     # token_embd, output_norm, output
++
++write(out0, keep0)
++write(out1, keep1)
+-- 
+2.43.0
+

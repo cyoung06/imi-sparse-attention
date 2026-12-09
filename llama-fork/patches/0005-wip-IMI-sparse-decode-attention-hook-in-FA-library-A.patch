@@ -1,0 +1,142 @@
+From 6346e90fc02f6f1c91a515905cbd4160e5fa97c3 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 07:52:01 +0000
+Subject: [PATCH 05/36] wip: IMI sparse decode attention hook in FA (library
+ API pending)
+
+---
+ ggml/src/ggml-cuda/fattn.cu       |  4 ++
+ ggml/src/ggml-cuda/imi-decode.cu  | 78 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/imi-decode.cuh | 13 ++++++
+ 3 files changed, 95 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/imi-decode.cu
+ create mode 100644 ggml/src/ggml-cuda/imi-decode.cuh
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index fb542d41c..92cdf5850 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "imi-decode.cuh"
+ 
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -829,6 +830,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_imi_decode_try(ctx, dst)) {
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+new file mode 100644
+index 000000000..7f1959440
+--- /dev/null
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -0,0 +1,78 @@
++// IMI (inverted multi-index) sparse attention for single-token decode.
++// Replaces FLASH_ATTN_EXT when: decode (1 query row per sequence), long context, f16 K/V, head dim 256.
++// One index per (device, layer) keyed by the K cache base pointer; under -sm tensor each GPU indexes its own KV head.
++// Build happens eagerly on first use outside CUDA-graph capture; per-step work (incl. index updates) is device-side.
++#include "imi-decode.cuh"
++#include <map>
++#include <mutex>
++#include <cstdlib>
++
++struct imi_state {
++    void * ws    = nullptr;
++    int    n_max = 0;
++    bool   built = false;
++};
++
++static std::mutex g_imi_mtx;
++static std::map<std::pair<int, const void *>, imi_state> g_imi;
++
++static int imi_env(const char * name, int def) {
++    const char * e = getenv(name);
++    return e ? atoi(e) : def;
++}
++
++bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const int enabled = imi_env("LLAMA_IMI_DECODE", 0);
++    if (!enabled) {
++        return false;
++    }
++    static const int min_ctx = imi_env("LLAMA_IMI_MIN_CTX", 32768);
++    static const int M       = imi_env("LLAMA_IMI_DECODE_M", 1730);
++    static const int W       = imi_env("LLAMA_IMI_DECODE_W", 1024);
++    static const int U       = imi_env("LLAMA_IMI_DECODE_U", 1024);
++    static const int N_MAX   = imi_env("LLAMA_IMI_DECODE_NMAX", 262144 + 4096);
++
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++
++    // single-sequence decode, d=256, f16 KV, one KV head per device, GQA 6
++    if (!mask || sinks || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
++        mask->type != GGML_TYPE_F16 || Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
++        Q->ne[1] != 1 || Q->ne[3] != 1 || K->ne[2] != 1 || K->ne[3] != 1 || Q->ne[2] % K->ne[2] != 0) {
++        return false;
++    }
++    const int n_kv = (int) K->ne[1];
++    if (n_kv < min_ctx || n_kv > N_MAX || K->nb[1] != 256 * sizeof(half) || V->nb[1] != 256 * sizeof(half) ||
++        Q->nb[2] != 256 * sizeof(float) /* heads contiguous: [6][256] */ || dst->src[5] != nullptr /* kv_rows not supported yet */) {
++        return false;
++    }
++
++    const void * key = K->view_src ? K->view_src->data : K->data;
++    imi_state * st;
++    {
++        std::lock_guard<std::mutex> lock(g_imi_mtx);
++        st = &g_imi[{ ctx.device, key }];
++    }
++    cudaStream_t stream = ctx.stream();
++    if (!st->built) {
++        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++        CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
++        if (cs != cudaStreamCaptureStatusNone) {
++            return false; // cannot allocate/build while capturing: use dense FA for this step
++        }
++        st->n_max = N_MAX;
++        CUDA_CHECK(cudaMalloc(&st->ws, imi_index_bytes(N_MAX)));
++        imi_build(st->ws, (const half *) K->data, (const half *) mask->data, n_kv, 12, stream);
++        st->built = true;
++    }
++
++    // dst layout for FA: [256, n_head, n_batch, 1] f32, rows contiguous
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[1] == 256 * sizeof(float));
++    float scale; memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++    imi_step(st->ws, (const float *) Q->data, 1, (const half *) K->data, (const half *) V->data,
++             (const half *) mask->data, n_kv, M, W, U, scale, (float *) dst->data, stream);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/imi-decode.cuh b/ggml/src/ggml-cuda/imi-decode.cuh
+new file mode 100644
+index 000000000..6c4df3a24
+--- /dev/null
++++ b/ggml/src/ggml-cuda/imi-decode.cuh
+@@ -0,0 +1,13 @@
++#pragma once
++#include "common.cuh"
++
++// IMI sparse decode attention hook (see imi-decode.cu). Returns true if it handled dst.
++bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// ---- IMI library API (implemented by imi/imi.cu from the rt-topk project) ----
++extern "C" {
++size_t imi_index_bytes(int n_max);
++void   imi_build(void * ws, const half * K, const half * mask, int n_kv, int iters, cudaStream_t s);
++void   imi_step(void * ws, const float * Q, int n_seq, const half * K, const half * V, const half * mask,
++                int n_kv, int M, int W, int U, float scale, float * out, cudaStream_t s);
++}
+-- 
+2.43.0
+

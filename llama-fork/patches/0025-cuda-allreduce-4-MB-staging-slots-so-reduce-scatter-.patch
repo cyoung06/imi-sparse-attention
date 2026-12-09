@@ -1,0 +1,26 @@
+From 7c3c2abe100ca803d090d9a302f1da6ee28376a8 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 18:56:01 +0000
+Subject: [PATCH 25/36] cuda allreduce: 4 MB staging slots so reduce-scatter
+ covers 64-seq decode (np56 571 -> 674, np64 594 -> 711 tok/s)
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index dfb52364f..efb1fa891 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -405,7 +405,7 @@ static constexpr int GGML_CUDA_AR_POOL_SIZE = 16;
+ 
+ // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
+ // Larger tensors are reduced by issuing multiple chunked launches.
+-static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
++static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 4 * 1024 * 1024; // 4 MB (reduce-scatter needs 2x the message: 64 seqs x 5120 x bf16 x 2)
+ 
+ // Copy-engine path: largest tensor accepted on this path; sets host_large /
+ // dev_tmp allocation size.
+-- 
+2.43.0
+

@@ -1,0 +1,71 @@
+From 224e4eb3f06039b1500992903c65857b1bdabf87 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 09:21:53 +0000
+Subject: [PATCH 12/36] sparse decode: lib-combine
+
+---
+ ggml/src/ggml-cuda/imi-lib.cu | 45 ++++++++++++++++++++++++-----------
+ 1 file changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-lib.cu b/ggml/src/ggml-cuda/imi-lib.cu
+index 1f583463d..e5687f1af 100644
+--- a/ggml/src/ggml-cuda/imi-lib.cu
++++ b/ggml/src/ggml-cuda/imi-lib.cu
+@@ -799,23 +799,40 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   }
+   grid_barrier(st0, NB);
+   stamp(st0, 4);
+-  // ======== phase 4: combine, warp per (sequence, output element); lanes preload the <= 8 * 32 partials
+-  for (int o = b * NWARP + w; o < n_seq * G * D; o += NB * NWARP) {
+-    const int sq = o / (G * D), g = (o / D) % G, c = o % D; void* ws = wsa[sq];
+-    const float* pm = P<float>(ws, O_PM); const float* pl = P<float>(ws, O_PL); const float* pacc = P<float>(ws, O_PACC);
+-    float mi[8], li[8], ai[8];
++  // ======== phase 4: combine. bps <= 32: thread per (sequence, output), all partial loads in flight; else warp per output
++  if (bps <= 32) {
++    for (int o = b * FT + tid; o < n_seq * G * D; o += NB * FT) {
++      const int sq = o / (G * D), g = (o / D) % G, c = o % D; void* ws = wsa[sq];
++      const float* pm = P<float>(ws, O_PM) + g * bps; const float* pl = P<float>(ws, O_PL) + g * bps; const float* pacc = P<float>(ws, O_PACC) + (size_t)g * bps * D + c;
++      float mi[32], ai[32];
++#pragma unroll
++      for (int i = 0; i < 32; ++i) { mi[i] = i < bps ? ldf(&pm[i]) : -INFINITY; ai[i] = i < bps ? ldf(&pacc[(size_t)i * D]) : 0.f; }
++      float Mx = -INFINITY;
++#pragma unroll
++      for (int i = 0; i < 32; ++i) Mx = fmaxf(Mx, mi[i]);
++      float num = 0.f, den = 0.f;
++#pragma unroll
++      for (int i = 0; i < 32; ++i) if (mi[i] != -INFINITY) { const float wt = __expf(mi[i] - Mx); num += wt * ai[i]; den += wt * ldf(&pl[i]); }
++      out[o] = den > 0.f ? num / den : 0.f;
++    }
++  } else {
++    for (int o = b * NWARP + w; o < n_seq * G * D; o += NB * NWARP) {
++      const int sq = o / (G * D), g = (o / D) % G, c = o % D; void* ws = wsa[sq];
++      const float* pm = P<float>(ws, O_PM); const float* pl = P<float>(ws, O_PL); const float* pacc = P<float>(ws, O_PACC);
++      float mi[8], li[8], ai[8];
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) { const int i = lane + 32 * k; const bool ok = i < bps;
+-      mi[k] = ok ? ldf(&pm[g * bps + i]) : -INFINITY; li[k] = ok ? ldf(&pl[g * bps + i]) : 0.f; ai[k] = ok ? ldf(&pacc[((size_t)g * bps + i) * D + c]) : 0.f; }
+-    float Mx = -INFINITY;
++      for (int k = 0; k < 8; ++k) { const int i = lane + 32 * k; const bool ok = i < bps;
++        mi[k] = ok ? ldf(&pm[g * bps + i]) : -INFINITY; li[k] = ok ? ldf(&pl[g * bps + i]) : 0.f; ai[k] = ok ? ldf(&pacc[((size_t)g * bps + i) * D + c]) : 0.f; }
++      float Mx = -INFINITY;
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) Mx = fmaxf(Mx, mi[k]);
+-    for (int k = 16; k; k >>= 1) Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, k));
+-    float num = 0.f, den = 0.f;
++      for (int k = 0; k < 8; ++k) Mx = fmaxf(Mx, mi[k]);
++      for (int k = 16; k; k >>= 1) Mx = fmaxf(Mx, __shfl_xor_sync(0xffffffffu, Mx, k));
++      float num = 0.f, den = 0.f;
+ #pragma unroll
+-    for (int k = 0; k < 8; ++k) if (mi[k] != -INFINITY) { const float wt = __expf(mi[k] - Mx); num += wt * ai[k]; den += wt * li[k]; }
+-    num = warp_sum(num); den = warp_sum(den);
+-    if (lane == 0) out[o] = den > 0.f ? num / den : 0.f;
++      for (int k = 0; k < 8; ++k) if (mi[k] != -INFINITY) { const float wt = __expf(mi[k] - Mx); num += wt * ai[k]; den += wt * li[k]; }
++      num = warp_sum(num); den = warp_sum(den);
++      if (lane == 0) out[o] = den > 0.f ? num / den : 0.f;
++    }
+   }
+   stamp(st0, 5);
+ }
+-- 
+2.43.0
+

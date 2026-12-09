@@ -1,0 +1,32 @@
+From 4b5237ed154270c565ff04eca7ede94b5b5b2798 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Wed, 18 Nov 2026 11:38:27 +0000
+Subject: [PATCH 02/36] cuda: Turing q8_0 uses MMQ above 5 columns (np8 x 4K:
+ 203.6 -> 219.6 tok/s)
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 57ab3a38b..d7b2433ea 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -319,6 +319,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     }
+     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
+     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_TURING) {
++        switch (type) { // tuned on RTX 2080 Ti: q8_0 m=4096 k=14336, MMQ 141.6us vs MMVQ 184.2us at n=8, tie at n=5
++            case GGML_TYPE_Q8_0:
++                return ne11 <= 5;
++            default:
++                return ne11 <= MMVQ_MAX_BATCH_SIZE;
++        }
++    }
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
+         switch (type) { // tuned on RTX 4090
+             case GGML_TYPE_Q2_K:
+-- 
+2.43.0
+

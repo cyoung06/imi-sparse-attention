@@ -1,0 +1,250 @@
+From b7214ffe406208a4a1fa28a9b2217c8d8290e325 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 14:00:01 +0000
+Subject: [PATCH 16/36] q35 conv/GDN fusions: batched decode (n_seq up to 64);
+ np8 238.6 -> 247.2, np4 151.6 -> 159.5 tok/s
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu     | 66 +++++++++++++++++++++++------
+ ggml/src/ggml-cuda/qwen35-fused.cu  | 21 ++++++---
+ ggml/src/ggml-cuda/qwen35-fused.cuh |  6 +++
+ 3 files changed, 75 insertions(+), 18 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index eb63ecb5b..a18e8a935 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4464,14 +4464,15 @@ static bool q35_is_unary(const ggml_tensor * t, ggml_unary_op op) {
+ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
+     ggml_tensor * cat = g->nodes[i];
+     if (cat->op != GGML_OP_CONCAT || cat->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cat, 0) != 0 ||
+-        cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
++        cat->ne[0] != 4 || cat->ne[2] < 1 || cat->ne[2] > 64 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
+         return 0;
+     }
+     const int64_t C  = cat->ne[1];
++    const int64_t NS = cat->ne[2];
+     ggml_tensor * st = cat->src[0];
+     ggml_tensor * xx = cat->src[1];
+-    if (st->ne[0] != 3 || st->ne[1] != C || !q35_is_f32_contig(st) || xx->type != GGML_TYPE_F32 ||
+-        xx->ne[0] != 1 || xx->ne[1] != C || xx->ne[2] != 1 || xx->ne[3] != 1 || C % 128 != 0) {
++    if (st->ne[0] != 3 || st->ne[1] != C || st->ne[2] != NS || !q35_is_f32_contig(st) || xx->type != GGML_TYPE_F32 ||
++        xx->ne[0] != 1 || xx->ne[1] != C || xx->ne[2] != NS || xx->ne[3] != 1 || C % 128 != 0) {
+         return 0;
+     }
+ 
+@@ -4535,13 +4536,15 @@ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     const ggml_tensor * cv = cpy->src[0];
+     const ggml_tensor * cd = cpy->src[1];
+     if (cv->view_offs != sizeof(float) || cv->ne[0] != 3 || cv->ne[1] != C || cv->nb[1] != 4 * sizeof(float) ||
+-        !q35_is_f32_contig(cd) || ggml_nelements(cd) != 3 * C) {
++        cv->ne[2] != NS || (NS > 1 && cv->nb[2] != (size_t) 4 * C * sizeof(float)) ||
++        !q35_is_f32_contig(cd) || ggml_nelements(cd) != 3 * C * NS) {
+         return 0;
+     }
+     // conv
+     const ggml_tensor * w = conv->src[1];
+     if (conv->src[2] != nullptr || !q35_is_f32_contig(w) || w->ne[0] != 4 || w->ne[1] != C ||
+-        conv->ne[0] != C || conv->ne[1] != 1 || !q35_is_f32_contig(silu) || silu->ne[0] != C) {
++        conv->ne[0] != C || conv->ne[1] != 1 || conv->ne[2] != NS || !q35_is_f32_contig(silu) || silu->ne[0] != C ||
++        ggml_nelements(silu) != C * NS) {
+         return 0;
+     }
+     // norms
+@@ -4549,9 +4552,10 @@ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     const int64_t Hk = rn[0]->ne[1];
+     for (int k = 0; k < 2; ++k) {
+         const ggml_tensor * v = rn[k]->src[0];
+-        if (v->ne[0] != Dk || v->ne[1] != Hk || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
++        if (v->ne[0] != Dk || v->ne[1] != Hk || v->ne[2] != 1 || v->ne[3] != NS || v->nb[0] != sizeof(float) ||
++            (NS > 1 && v->nb[3] != (size_t) C * sizeof(float)) ||
+             v->nb[1] != (size_t) Dk * sizeof(float) || v->view_offs != (size_t) k * Dk * Hk * sizeof(float) ||
+-            !q35_is_f32_contig(sc[k]) || sc[k]->ne[0] != Dk || sc[k]->ne[1] != Hk) {
++            !q35_is_f32_contig(sc[k]) || sc[k]->ne[0] != Dk || sc[k]->ne[1] != Hk || ggml_nelements(sc[k]) != Dk * Hk * NS) {
+             return 0;
+         }
+     }
+@@ -4581,6 +4585,12 @@ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     a.eps_k   = ggml_get_op_params_f32(rn[1], 0);
+     a.scale_k = ggml_get_op_params_f32(sc[1], 0);
+     a.bias_k  = ggml_get_op_params_f32(sc[1], 1);
++    a.n_seq  = (int) NS;
++    a.st_s   = 3 * C;
++    a.x_s    = NS > 1 ? (int64_t) (xx->nb[2] / sizeof(float)) : 0;
++    a.ns_s   = 3 * C;
++    a.silu_s = C;
++    a.qk_s   = Dk * Hk;
+     ggml_cuda_q35_conv_launch(a, ctx->stream());
+     // chain inputs (e.g. the gathered conv state) may share memory with passthrough outputs
+     // allocated later in the graph, so passthrough nodes must run after the fused kernel
+@@ -4593,10 +4603,11 @@ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+ // F_B: starts at ADD(alpha, dt_bias)
+ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
+     ggml_tensor * add = g->nodes[i];
+-    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || add->ne[1] != 1 || add->ne[2] != 1 || add->ne[3] != 1) {
++    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || add->ne[1] != 1 || add->ne[2] < 1 || add->ne[2] > 64 || add->ne[3] != 1) {
+         return 0;
+     }
+-    const int64_t H = add->ne[0];
++    const int64_t H  = add->ne[0];
++    const int64_t NS = add->ne[2];
+ 
+     ggml_tensor * sp = nullptr, * gm = nullptr, * sig = nullptr, * gdn = nullptr, * cpy = nullptr;
+     ggml_tensor * rn = nullptr, * mw = nullptr, * sz = nullptr, * out = nullptr;
+@@ -4634,10 +4645,10 @@ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     const ggml_tensor * s  = gdn->src[5];
+     const int64_t S_v = v->ne[0];
+     const int64_t Hk  = q->ne[1];
+-    if (S_v != 128 || v->ne[1] != H || v->ne[2] != 1 || v->ne[3] != 1 || q->ne[0] != 128 || q->ne[2] != 1 || q->ne[3] != 1 ||
++    if (S_v != 128 || v->ne[1] != H || v->ne[2] != 1 || v->ne[3] != NS || q->ne[0] != 128 || q->ne[2] != 1 || q->ne[3] != NS ||
+         !ggml_are_same_shape(q, k) || !ggml_are_same_stride(q, k) || q->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
+         H % Hk != 0 || ga->ne[0] != 1 || q35_base(ga) != gm || be != sig || ggml_get_op_params_i32(gdn, 0) > 1 ||
+-        !q35_is_f32_contig(s) || ggml_nelements(s) != S_v * S_v * H || gdn->type != GGML_TYPE_F32) {
++        !q35_is_f32_contig(s) || ggml_nelements(s) != S_v * S_v * H * NS || gdn->type != GGML_TYPE_F32 || H * NS > 1024) {
+         return 0;
+     }
+     ggml_cuda_gated_delta_net_fused_cache cache;
+@@ -4650,7 +4661,8 @@ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     const ggml_tensor * A     = gm->src[1];
+     const ggml_tensor * braw  = sig->src[0];
+     if (alpha->type != GGML_TYPE_F32 || alpha->nb[0] != sizeof(float) || !q35_is_f32_contig(dt) || ggml_nelements(dt) != H ||
+-        !q35_is_f32_contig(A) || ggml_nelements(A) != H || braw->type != GGML_TYPE_F32 || ggml_nelements(braw) != H ||
++        alpha->ne[0] != H || alpha->ne[2] != NS ||
++        !q35_is_f32_contig(A) || ggml_nelements(A) != H || braw->type != GGML_TYPE_F32 || ggml_nelements(braw) != H * NS ||
+         braw->ne[0] != 1 || braw->ne[1] != H || !ggml_is_contiguous(add) || !ggml_is_contiguous(sp) || !ggml_is_contiguous(gm)) {
+         return 0;
+     }
+@@ -4659,8 +4671,9 @@ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     const ggml_tensor * nw = mw->src[1];
+     const ggml_tensor * zv = sz->src[0];
+     if (av->view_offs != 0 || av->ne[0] != S_v || av->ne[1] != H || av->nb[1] != (size_t) S_v * sizeof(float) ||
++        av->ne[3] != NS || (NS > 1 && av->nb[3] != (size_t) S_v * H * sizeof(float)) ||
+         !q35_is_f32_contig(nw) || ggml_nelements(nw) != S_v || zv->type != GGML_TYPE_F32 || zv->ne[0] != S_v ||
+-        zv->ne[1] != H || zv->nb[0] != sizeof(float) || !q35_is_f32_contig(out) || ggml_nelements(out) != S_v * H) {
++        zv->ne[1] != H || zv->ne[3] != NS || zv->nb[0] != sizeof(float) || !q35_is_f32_contig(out) || ggml_nelements(out) != S_v * H * NS) {
+         return 0;
+     }
+     const ggml_tensor * chain[] = { add, sp, gm, sig, rn, mw, sz };
+@@ -4695,6 +4708,18 @@ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     a.H = (int) H;
+     a.Hk = (int) Hk;
+     a.eps = ggml_get_op_params_f32(rn, 0);
++    a.n_seq = (int) NS;
++    if (NS > 1) {
++        a.q_s   = q->nb[3] / sizeof(float);
++        a.v_s   = v->nb[3] / sizeof(float);
++        a.al_s  = alpha->nb[2] / sizeof(float);
++        a.be_s  = braw->nb[3] / sizeof(float);
++        a.si_s  = S_v * S_v * H;
++        a.so_s  = S_v * S_v * H;
++        a.at_s  = S_v * H;
++        a.z_s   = zv->nb[3] / sizeof(float);
++        a.out_s = S_v * H;
++    }
+     ggml_cuda_q35_gdn_launch(a, ctx->device, ctx->stream());
+     return end - i;
+ }
+@@ -5772,6 +5797,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                {
++                    static int dump_left = getenv("Q35_DUMP") ? atoi(getenv("Q35_DUMP")) : 0;
++                    static int dump_dev = -1;
++                    if (dump_left > 0 && cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && cgraph->nodes[i]->src[2]->ne[2] == 1 &&
++                        cgraph->nodes[i]->src[2]->ne[3] > 1 && (dump_dev < 0 || dump_dev == cuda_ctx->device)) {
++                        dump_dev = cuda_ctx->device;
++                        dump_left--;
++                        for (int j = std::max(0, i - 45); j < std::min(cgraph->n_nodes, i + 25); ++j) {
++                            const ggml_tensor * t = cgraph->nodes[j];
++                            fprintf(stderr, "[q35dump] %4d %-16s %-28s ne[%lld,%lld,%lld,%lld] nb1 %zu src0 %s src1 %s\n", j - i, ggml_op_desc(t), t->name,
++                                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->nb[1],
++                                t->src[0] ? t->src[0]->name : "-", t->src[1] ? t->src[1]->name : "-");
++                        }
++                    }
++                }
+                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 if (nodes_to_skip != 0) {
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cu b/ggml/src/ggml-cuda/qwen35-fused.cu
+index 1ad64b545..36af73a6a 100644
+--- a/ggml/src/ggml-cuda/qwen35-fused.cu
++++ b/ggml/src/ggml-cuda/qwen35-fused.cu
+@@ -4,8 +4,13 @@
+ // F_A: conv path. One thread per channel, 128 channels per block. Blocks whose
+ // channel range is a q or k head additionally do the per-head L2 (rms) norm.
+ // ---------------------------------------------------------------------------
+-static __global__ void __launch_bounds__(128) q35_conv_kernel(const ggml_cuda_q35_conv_args a) {
++static __global__ void __launch_bounds__(128) q35_conv_kernel(ggml_cuda_q35_conv_args a) {
+     const int c = blockIdx.x * 128 + threadIdx.x;
++    if (blockIdx.y > 0) {
++        const int sq = blockIdx.y;
++        a.conv_state += sq * a.st_s; a.x += sq * a.x_s; a.new_state += sq * a.ns_s; a.silu_out += sq * a.silu_s;
++        a.q_out += sq * a.qk_s; a.k_out += sq * a.qk_s;
++    }
+ 
+     const float s0 = a.conv_state[c * 3 + 0];
+     const float s1 = a.conv_state[c * 3 + 1];
+@@ -54,7 +59,7 @@ static __global__ void __launch_bounds__(128) q35_conv_kernel(const ggml_cuda_q3
+ 
+ void ggml_cuda_q35_conv_launch(const ggml_cuda_q35_conv_args & args, cudaStream_t stream) {
+     GGML_ASSERT(args.C % 128 == 0 && args.Dk == 128);
+-    q35_conv_kernel<<<args.C / 128, 128, 0, stream>>>(args);
++    q35_conv_kernel<<<dim3(args.C / 128, args.n_seq), 128, 0, stream>>>(args);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -71,8 +76,14 @@ static constexpr int Q35_COLS_PER_CTA  = Q35_COLS_PER_WARP * Q35_NUM_WARPS; // 1
+ static constexpr int Q35_CTAS_PER_HEAD = Q35_SV / Q35_COLS_PER_CTA;         // 8
+ 
+ static __global__ void __launch_bounds__(32 * Q35_NUM_WARPS, 2)
+-q35_gdn_kernel(const ggml_cuda_q35_gdn_args a, unsigned int * counters) {
++q35_gdn_kernel(ggml_cuda_q35_gdn_args a, unsigned int * counters) {
+     const int h           = blockIdx.x;
++    if (blockIdx.y > 0) {
++        const int sq = blockIdx.y;
++        a.q += sq * a.q_s; a.k += sq * a.q_s; a.v += sq * a.v_s; a.alpha += sq * a.al_s; a.beta_raw += sq * a.be_s;
++        a.state_in += sq * a.si_s; a.state_out += sq * a.so_s; a.attn += sq * a.at_s; a.z += sq * a.z_s; a.out += sq * a.out_s;
++        counters += sq * a.H;
++    }
+     const int lane        = threadIdx.x;
+     const int col_in_warp = lane / Q35_LANES_PER_COL;
+     const int lane_in_col = lane - col_in_warp * Q35_LANES_PER_COL;
+@@ -173,8 +184,8 @@ void ggml_cuda_q35_gdn_launch(const ggml_cuda_q35_gdn_args & args, int device, c
+         CUDA_CHECK(cudaMalloc(&counters[device], 1024 * sizeof(unsigned int)));
+         CUDA_CHECK(cudaMemset(counters[device], 0, 1024 * sizeof(unsigned int)));
+     }
+-    GGML_ASSERT(args.H <= 1024);
+-    dim3 grid(args.H, 1, Q35_CTAS_PER_HEAD);
++    GGML_ASSERT(args.H * args.n_seq <= 1024);
++    dim3 grid(args.H, args.n_seq, Q35_CTAS_PER_HEAD);
+     dim3 block(32, Q35_NUM_WARPS, 1);
+     q35_gdn_kernel<<<grid, block, 0, stream>>>(args, counters[device]);
+ }
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cuh b/ggml/src/ggml-cuda/qwen35-fused.cuh
+index b9d963c7e..5cf1e284e 100644
+--- a/ggml/src/ggml-cuda/qwen35-fused.cuh
++++ b/ggml/src/ggml-cuda/qwen35-fused.cuh
+@@ -26,6 +26,9 @@ struct ggml_cuda_q35_conv_args {
+     int           Hk;
+     float         eps_q, scale_q, bias_q;
+     float         eps_k, scale_k, bias_k;
++    // batched decode: one token per sequence, sequence = blockIdx.y (strides in floats)
++    int           n_seq = 1;
++    int64_t       st_s = 0, x_s = 0, ns_s = 0, silu_s = 0, qk_s = 0;
+ };
+ 
+ struct ggml_cuda_q35_gdn_args {
+@@ -49,6 +52,9 @@ struct ggml_cuda_q35_gdn_args {
+     int           H;
+     int           Hk;
+     float         eps;
++    // batched decode (strides in floats)
++    int           n_seq = 1;
++    int64_t       q_s = 0, v_s = 0, al_s = 0, be_s = 0, si_s = 0, so_s = 0, at_s = 0, z_s = 0, out_s = 0;
+ };
+ 
+ void ggml_cuda_q35_conv_launch(const ggml_cuda_q35_conv_args & args, cudaStream_t stream);
+-- 
+2.43.0
+

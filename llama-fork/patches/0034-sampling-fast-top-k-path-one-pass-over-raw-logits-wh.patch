@@ -1,0 +1,133 @@
+From 08d7e79c674197f4e79df7470cfaf3d8c6fb4e86 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Sat, 21 Nov 2026 17:51:53 +0000
+Subject: [PATCH 34/36] sampling: fast top-k path (one pass over raw logits
+ when the chain starts with top-k and nothing before it changes the ranking;
+ -inf biases excluded; grammar-first/resample use the full vocab). Server
+ 128x1200: 786 -> 874 tok/s (36/28 split). LLAMA_PP_STATS: report wait for
+ stage-0 rows
+
+---
+ common/sampling.cpp     | 66 +++++++++++++++++++++++++++++++++++++++--
+ src/llama-pp-remote.cpp |  7 +++++
+ 2 files changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..8437a8e63 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -131,7 +131,41 @@ struct common_sampler {
+         llama_sampler_reset(chain);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
++    // fast top-k path: when the chain starts with top-k and nothing before it can change the ranking, select the
++    // top-k candidates straight from the raw logits (one pass) instead of building and sorting a full-vocab array.
++    // -1 = not decided yet, 0 = disabled
++    int fast_k = -1;
++    std::vector<uint8_t> banned; // tokens with a -INFINITY bias (user or model suppress list)
++
++    void init_fast(const llama_vocab * vocab, int n_vocab) {
++        fast_k = 0;
++        const auto & p = params;
++        if (rbudget || p.mirostat != 0 || p.n_probs > 0 || p.top_k <= 0 || p.top_k > 256) return;
++        if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) return;
++        if (p.dry_multiplier != 0.0f || p.top_n_sigma > 0.0f) return;
++        bool has_top_k = false;
++        for (auto t : p.samplers) {
++            if (t == COMMON_SAMPLER_TYPE_TOP_K) { has_top_k = true; break; }
++            // these are no-ops with the checks above, or keep the ranking (temperature)
++            if (t != COMMON_SAMPLER_TYPE_PENALTIES && t != COMMON_SAMPLER_TYPE_DRY &&
++                t != COMMON_SAMPLER_TYPE_TOP_N_SIGMA && t != COMMON_SAMPLER_TYPE_TEMPERATURE) return;
++        }
++        if (!has_top_k) return;
++        banned.assign(n_vocab, 0);
++        for (const auto & lb : p.logit_bias) {
++            if (lb.token < 0 || lb.token >= n_vocab) continue;
++            if (lb.bias == -INFINITY) banned[lb.token] = 1;
++            else if (lb.bias != 0.0f) return; // a finite bias can change the ranking
++        }
++        int32_t n_suppress = 0;
++        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++        for (int32_t i = 0; i < n_suppress; ++i) {
++            if (suppress[i] >= 0 && suppress[i] < n_vocab) banned[suppress[i]] = 1;
++        }
++        fast_k = std::max(p.top_k, p.min_keep);
++    }
++
++    void set_logits(struct llama_context * ctx, int idx, bool full = false) {
+         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+@@ -156,6 +190,32 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            if (fast_k < 0) {
++                init_fast(vocab, n_vocab);
++            }
++            if (!full && fast_k > 0 && fast_k < n_vocab) {
++                // min-heap of the fast_k best (logit, id)
++                const int k = fast_k;
++                cur.resize(k);
++                int n = 0;
++                auto less = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
++                const uint8_t * ban = banned.data();
++                for (llama_token t = 0; t < n_vocab; ++t) {
++                    if (ban[t]) continue;
++                    const float v = logits[t];
++                    if (n < k) {
++                        cur[n++] = llama_token_data{t, v, 0.0f};
++                        if (n == k) std::make_heap(cur.begin(), cur.end(), less);
++                    } else if (v > cur.front().logit) {
++                        std::pop_heap(cur.begin(), cur.end(), less);
++                        cur.back() = llama_token_data{t, v, 0.0f};
++                        std::push_heap(cur.begin(), cur.end(), less);
++                    }
++                }
++                cur.resize(n);
++                cur_p = { cur.data(), cur.size(), -1, false };
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -624,7 +684,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->set_logits(ctx, idx, grammar_first && grammar_should_apply(gsmpl));
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+@@ -678,7 +738,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+ 
+     // resampling:
+     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->set_logits(ctx, idx, true);
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+ 
+diff --git a/src/llama-pp-remote.cpp b/src/llama-pp-remote.cpp
+index d33db3868..46c17791b 100644
+--- a/src/llama-pp-remote.cpp
++++ b/src/llama-pp-remote.cpp
+@@ -140,6 +140,13 @@ bool llama_pp_remote::presubmit(const llama_token * tok, const llama_pos * pos,
+ void llama_pp_remote::batch_rows(const llama_token * tok, const llama_pos * pos, const int32_t * n_seq_id, llama_seq_id ** seq_id,
+                                  int32_t n, int32_t n_embd, std::vector<float> & out) {
+     std::lock_guard<std::mutex> lock(mtx_);
++    // LLAMA_PP_STATS=1: report how long this host waits for stage-0 rows (box-1 bound if large)
++    static const bool stats = getenv("LLAMA_PP_STATS") != nullptr;
++    static double st_wait = 0; static long st_n = 0;
++    const int64_t st_t0 = ggml_time_us();
++    struct st_guard { const int64_t t0; double & acc; long & cnt; ~st_guard() {
++        if (!stats) return; acc += (ggml_time_us() - t0) / 1000.0;
++        if (++cnt % 200 == 0) LLAMA_LOG_WARN("llama_pp_remote: avg wait for stage-0 rows %.2f ms per decode\n", acc / cnt); } } st_g{st_t0, st_wait, st_n};
+     n_embd_ = n_embd;
+     out.resize((size_t) n * n_embd);
+     std::vector<int32_t> missing;
+-- 
+2.43.0
+

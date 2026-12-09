@@ -1,0 +1,191 @@
+From 18df2e6d59d6daa1f4d54f1d292ae104220c5243 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 09:13:49 +0000
+Subject: [PATCH 10/36] sparse decode: kv_rows support (scatter per-seq masks),
+ LLAMA_SPARSE_VERIFY dense comparison
+
+---
+ ggml/src/ggml-cuda/fattn.cu      | 29 ++++++++++++
+ ggml/src/ggml-cuda/imi-decode.cu | 81 ++++++++++++++++++++++++++++----
+ 2 files changed, 100 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 92cdf5850..0e57214fa 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -5,6 +5,9 @@
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
+ #include "imi-decode.cuh"
++#include <vector>
++#include <cmath>
++void ggml_cuda_flash_attn_ext_dense_for_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -830,9 +833,35 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    static int sp_verify = getenv("LLAMA_SPARSE_VERIFY") ? atoi(getenv("LLAMA_SPARSE_VERIFY")) : 0;
+     if (ggml_cuda_imi_decode_try(ctx, dst)) {
++        if (sp_verify <= 0) {
++            return;
++        }
++        // debug (requires GGML_CUDA_DISABLE_GRAPHS=1): compare the sparse result with dense FA, keep the sparse result
++        sp_verify--;
++        const int64_t n = ggml_nelements(dst);
++        std::vector<float> a(n), b(n);
++        CUDA_CHECK(cudaMemcpyAsync(a.data(), dst->data, n * sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        static thread_local bool in_verify = false;
++        in_verify = true;
++        ggml_cuda_flash_attn_ext_dense_for_verify(ctx, dst);
++        in_verify = false;
++        CUDA_CHECK(cudaMemcpyAsync(b.data(), dst->data, n * sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        double num = 0, den = 0, mx = 0;
++        for (int64_t i = 0; i < n; ++i) { const double d = a[i] - b[i]; num += d * d; den += (double) b[i] * b[i]; mx = std::max(mx, std::fabs(d)); }
++        fprintf(stderr, "[sparse-verify] dev%d n_seq %lld n_kv %lld rel_l2 %.5f max_abs %.5f\n", ctx.device,
++            (long long) (dst->src[5] ? dst->src[0]->ne[3] : dst->src[0]->ne[1]), (long long) dst->src[1]->ne[1], std::sqrt(num / (den + 1e-30)), mx);
++        CUDA_CHECK(cudaMemcpyAsync(dst->data, a.data(), n * sizeof(float), cudaMemcpyHostToDevice, ctx.stream()));
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+         return;
+     }
++    ggml_cuda_flash_attn_ext_dense_for_verify(ctx, dst);
++}
++
++void ggml_cuda_flash_attn_ext_dense_for_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index cdffa1e9b..df3f450bd 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -13,6 +13,27 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++// kv_rows FA variant: sequence s attends cells rows[j, s] with mask[j, s]. The sparse libraries take one mask row per
++// sequence over the whole cache, so scatter: full[s][c] = -inf everywhere, then full[s][rows[j,s]] = mask[j,s] (finite only,
++// so padded duplicate row entries carrying -inf cannot clobber a real cell).
++static __global__ void sp_fill_ninf(half * full, int n_kv, size_t stride) {
++    const int s = blockIdx.y;
++    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n_kv; c += gridDim.x * blockDim.x) {
++        full[(size_t) s * stride + c] = __ushort_as_half((unsigned short) 0xFC00);
++    }
++}
++static __global__ void sp_scatter_rows(half * full, size_t stride, const int32_t * rows, size_t rows_stride,
++                                       const half * mask, size_t mask_stride, int n_rows, int n_kv) {
++    const int s = blockIdx.y;
++    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n_rows; j += gridDim.x * blockDim.x) {
++        const half m = mask[(size_t) s * mask_stride + j];
++        const int  c = rows[(size_t) s * rows_stride + j];
++        if (!__hisinf(m) && c >= 0 && c < n_kv) {
++            full[(size_t) s * stride + c] = m;
++        }
++    }
++}
++
+ enum sparse_mode { SPARSE_NONE = 0, SPARSE_IMI = 1, SPARSE_QUEST = 2 };
+ 
+ struct sparse_state {
+@@ -21,6 +42,7 @@ struct sparse_state {
+     int     n_seq    = 0;
+     int     n_kv     = 0;            // n_kv at build time
+     bool    built    = false;
++    half *  full     = nullptr;      // [32][N_MAX] scattered masks (kv_rows path)
+ };
+ 
+ static std::mutex g_sp_mtx;
+@@ -55,29 +77,50 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const ggml_tensor * mask  = dst->src[3];
+     const ggml_tensor * sinks = dst->src[4];
+ 
+-    if (dbg > 0 && Q->ne[0] == 256) {
++    if (dbg > 0 && Q->ne[0] == 256 && Q->ne[1] == 1) {
+         dbg--;
+         fprintf(stderr, "[sparse] dev%d Q[%lld,%lld,%lld,%lld] nb[%zu,%zu,%zu] K[%lld,%lld,%lld,%lld] type %d nb1 %zu mask %s[%lld,%lld,%lld,%lld] nb1 %zu src5 %s\n",
+             ctx.device, (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+             (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3], (int) K->type, K->nb[1],
+             mask ? "yes" : "no", mask ? (long long) mask->ne[0] : 0LL, mask ? (long long) mask->ne[1] : 0LL, mask ? (long long) mask->ne[2] : 0LL,
+             mask ? (long long) mask->ne[3] : 0LL, mask ? mask->nb[1] : 0, dst->src[5] ? "yes" : "no");
++        if (dst->src[5]) { const ggml_tensor * r = dst->src[5]; fprintf(stderr, "  rows type %d ne[%lld,%lld] nb[%zu,%zu]  mask nb[%zu,%zu,%zu]  dst ne[%lld,%lld,%lld,%lld] nb[%zu,%zu,%zu]  Qnb3 %zu\n",
++            (int) r->type, (long long) r->ne[0], (long long) r->ne[1], r->nb[0], r->nb[1], mask->nb[1], mask->nb[2], mask->nb[3],
++            (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3], dst->nb[1], dst->nb[2], dst->nb[3], Q->nb[3]); }
+     }
+ 
+     const bool q8 = K->type == GGML_TYPE_Q8_0;
+     const size_t row_bytes = q8 ? 272 : 512;
+-    const int n_seq = (int) Q->ne[1];
+-    if (!mask || sinks || dst->src[5] != nullptr || Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
++    const ggml_tensor * rows = dst->src[5];
++    if (!mask || sinks || Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+         !(K->type == GGML_TYPE_F16 || q8) || V->type != K->type ||
+-        Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 || n_seq < 1 || n_seq > 32 ||
+-        Q->ne[3] != 1 || K->ne[2] != 1 || K->ne[3] != 1 || Q->ne[2] != 6 ||
+-        Q->nb[2] != 256 * sizeof(float) || Q->nb[1] != 6 * 256 * sizeof(float) ||
+-        K->nb[1] != row_bytes || V->nb[1] != row_bytes || mask->ne[1] < n_seq || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+-        dst->type != GGML_TYPE_F32 || dst->nb[1] != 256 * sizeof(float)) {
++        Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 || Q->ne[2] != 6 ||
++        K->ne[2] != 1 || K->ne[3] != 1 || K->nb[1] != row_bytes || V->nb[1] != row_bytes ||
++        Q->nb[1] != 6 * 256 * sizeof(float) || Q->nb[2] != 256 * sizeof(float) ||
++        dst->type != GGML_TYPE_F32 || dst->nb[1] != 256 * sizeof(float) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    int n_seq;
++    if (rows) {
++        // decode with kv_rows: one query row per slice (= sequence)
++        if (rows->type != GGML_TYPE_I32 || Q->ne[1] != 1 || rows->ne[1] != Q->ne[3] || rows->nb[0] != sizeof(int32_t) ||
++            mask->ne[0] != rows->ne[0] || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
++            Q->nb[3] != 6 * 256 * sizeof(float)) {
++            return false;
++        }
++        n_seq = (int) Q->ne[3];
++    } else {
++        if (Q->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[1] < Q->ne[1]) {
++            return false;
++        }
++        n_seq = (int) Q->ne[1];
++    }
++    if (n_seq < 1 || n_seq > 32) {
+         return false;
+     }
+     const int n_kv = (int) K->ne[1];
+-    if (n_kv < min_ctx || n_kv > N_MAX) {
++    const int ctx_per_seq = rows ? (int) rows->ne[0] : n_kv;
++    if (ctx_per_seq < min_ctx || n_kv > N_MAX) {
+         return false;
+     }
+ 
+@@ -89,7 +132,25 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     }
+     cudaStream_t stream = ctx.stream();
+     const half * mk = (const half *) mask->data;
+-    const size_t mstride = mask->nb[1] / sizeof(half);
++    size_t mstride = mask->nb[1] / sizeof(half);
++    if (rows) {
++        if (!st->full) {
++            cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
++            CUDA_CHECK(cudaStreamIsCapturing(stream, &cs0));
++            if (cs0 != cudaStreamCaptureStatusNone) {
++                return false;
++            }
++            CUDA_CHECK(cudaMalloc(&st->full, (size_t) 32 * N_MAX * sizeof(half)));
++        }
++        const dim3 gf((n_kv + 255) / 256 < 512 ? (n_kv + 255) / 256 : 512, n_seq);
++        sp_fill_ninf<<<gf, 256, 0, stream>>>(st->full, n_kv, (size_t) N_MAX);
++        const int n_rows = (int) rows->ne[0];
++        const dim3 gs((n_rows + 255) / 256 < 512 ? (n_rows + 255) / 256 : 512, n_seq);
++        sp_scatter_rows<<<gs, 256, 0, stream>>>(st->full, (size_t) N_MAX, (const int32_t *) rows->data, rows->nb[1] / sizeof(int32_t),
++                                               mk, mask->nb[3] / sizeof(half), n_rows, n_kv);
++        mk = st->full;
++        mstride = N_MAX;
++    }
+ 
+     const bool need_build = !st->built || st->n_seq != n_seq || n_kv < st->n_kv;
+     if (need_build) {
+-- 
+2.43.0
+

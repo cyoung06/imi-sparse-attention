@@ -1,0 +1,58 @@
+From a1fa8f89985546f2ab9d35dfbdfce0878c35a92e Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Sat, 21 Nov 2026 17:17:32 +0000
+Subject: [PATCH 33/36] pp split script: per-stage block_count (stage 1 = L -
+ split), PP_SPLIT env (multiple of 4). Best server split on 2x4 2080Ti: 40/24
+ (128x1200 tokens: 32/32 715, 36/28 759, 40/24 786 tok/s; 44/20 OOMs box 1)
+
+---
+ tools/pp-bench/split_pp.py | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/tools/pp-bench/split_pp.py b/tools/pp-bench/split_pp.py
+index e8cb05e38..267c31fb4 100644
+--- a/tools/pp-bench/split_pp.py
++++ b/tools/pp-bench/split_pp.py
+@@ -2,7 +2,7 @@
+ #   stage0: token_embd + blk.[0, L/2) + output_norm (no lm_head, no MTP)
+ #   stage1: blk.[L/2, L) renumbered to [0, L/2) + output_norm + output + token_embd (loader needs it)
+ # block_count is set to L/2 and MTP/nextn blocks are dropped. Weights are copied byte-for-byte.
+-import sys, re
++import sys, re, os
+ import gguf
+ 
+ src, out0, out1 = sys.argv[1:4]
+@@ -12,10 +12,11 @@ L = int(r.fields[f"{arch}.block_count"].contents())
+ nextn_key = f"{arch}.nextn_predict_layers"
+ n_nextn = int(r.fields[nextn_key].contents()) if nextn_key in r.fields else 0
+ L_main = L - n_nextn
+-H = L_main // 2
++H = int(os.environ.get("PP_SPLIT", L_main // 2))
++assert H % 4 == 0, "split must keep the every-4th-layer attention pattern aligned"
+ print(f"arch={arch} block_count={L} nextn={n_nextn} main={L_main} split at {H}")
+ 
+-def write(dst, keep):
++def write(dst, keep, n_blocks):
+     w = gguf.GGUFWriter(dst, arch, endianess=r.endianess)
+     for f in r.fields.values():
+         if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith("GGUF."):
+@@ -23,7 +24,7 @@ def write(dst, keep):
+         vt = f.types[0]; st = f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
+         val = f.contents()
+         if f.name == f"{arch}.block_count":
+-            val = H
++            val = n_blocks
+         elif f.name == nextn_key:
+             val = 0
+         w.add_key_value(f.name, val, vt, sub_type=st)
+@@ -54,5 +55,5 @@ def keep1(n):
+         return f"blk.{il - H}.{m.group(2)}" if H <= il < L_main else None
+     return n                     # token_embd, output_norm, output
+ 
+-write(out0, keep0)
+-write(out1, keep1)
++write(out0, keep0, H)
++write(out1, keep1, L_main - H)
+-- 
+2.43.0
+

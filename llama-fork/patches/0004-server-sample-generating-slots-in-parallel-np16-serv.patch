@@ -1,0 +1,76 @@
+From daf968af85b52a8f0b81cc56341077f4cde8a614 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Wed, 18 Nov 2026 13:36:29 +0000
+Subject: [PATCH 04/36] server: sample generating slots in parallel (np16
+ serving: 53.6 -> 48.6 ms/step, 18.6 -> 20.6 tok/s per seq)
+
+---
+ tools/server/server-context.cpp | 38 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0cdc02284..b4b0f6fe5 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -315,6 +315,7 @@ struct server_slot {
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
++    llama_token pre_sampled = LLAMA_TOKEN_NULL; // token sampled in the parallel pre-pass of post_decode
+ 
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+@@ -4748,6 +4749,39 @@ private:
+                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+         };
+ 
++        // sampling over a large vocab (248K for Qwen3.5) costs ~0.5 ms per slot on the CPU; with many
++        // generating slots this serialized loop dominated the step. Sample plain generating slots in
++        // parallel first (each slot owns its sampler; logits are read-only once synchronized).
++        {
++            std::vector<server_slot *> par;
++            for (auto & slot : slots) {
++                slot.pre_sampled = LLAMA_TOKEN_NULL;
++                if (slot.state == SLOT_STATE_GENERATING && is_inside_view(slot.i_batch) &&
++                        !(slot.can_speculate() && !slot.spec_draft.empty()) && slot.task &&
++                        slot.task->params.sampling.n_probs == 0) {
++                    par.push_back(&slot);
++                }
++            }
++            if (par.size() >= 2) {
++                // synchronize and reorder outputs on this thread before concurrent reads
++                llama_get_logits_ith(par[0]->ctx_tgt, par[0]->i_batch - off);
++                const int nth = (int) std::min<size_t>(par.size(), std::max(1u, std::thread::hardware_concurrency() / 2));
++                std::vector<std::thread> workers;
++                workers.reserve(nth);
++                for (int t = 0; t < nth; ++t) {
++                    workers.emplace_back([&par, nth, t, off]() {
++                        for (size_t k = t; k < par.size(); k += nth) {
++                            server_slot & sl = *par[k];
++                            sl.pre_sampled = common_sampler_sample(sl.smpl.get(), sl.ctx_tgt, sl.i_batch - off);
++                        }
++                    });
++                }
++                for (auto & w : workers) {
++                    w.join();
++                }
++            }
++        }
++
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+@@ -4806,7 +4840,9 @@ private:
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                id = slot.pre_sampled != LLAMA_TOKEN_NULL ? slot.pre_sampled
++                                                          : common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                slot.pre_sampled = LLAMA_TOKEN_NULL;
+             }
+ 
+             slot.i_batch = -1;
+-- 
+2.43.0
+

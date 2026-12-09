@@ -1,0 +1,558 @@
+From 84eae93a2a244a478cc025c89c59bb91ee954293 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 15:28:07 +0000
+Subject: [PATCH 22/36] tiered KV: per-sequence KV streams via window API
+ (imi/quest _win), cached Quest; exact vs dense
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu |  65 ++++++++++++--
+ ggml/src/ggml-cuda/imi-kv.cuh    |   2 +
+ ggml/src/ggml-cuda/imi-lib.cu    |  28 ++++---
+ ggml/src/ggml-cuda/imi-lib.h     |   5 ++
+ ggml/src/ggml-cuda/quest-lib.cu  | 140 +++++++++++++++++++++++++++----
+ ggml/src/ggml-cuda/quest-lib.h   |   6 ++
+ 6 files changed, 210 insertions(+), 36 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index 34b60b68b..60e742dea 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -103,13 +103,28 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     if (!mask || sinks || Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+         !(K->type == GGML_TYPE_F16 || q8) || V->type != K->type ||
+         Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 || Q->ne[2] != 6 ||
+-        K->ne[2] != 1 || K->ne[3] != 1 || K->nb[1] != row_bytes || V->nb[1] != row_bytes ||
++        K->ne[2] != 1 || K->nb[1] != row_bytes || V->nb[1] != row_bytes ||
+         Q->nb[1] != 6 * 256 * sizeof(float) || Q->nb[2] != 256 * sizeof(float) ||
+         dst->type != GGML_TYPE_F32 || dst->nb[1] != 256 * sizeof(float) || !ggml_is_contiguous(dst)) {
+         return false;
+     }
+     int n_seq;
+-    if (rows) {
++    // per-sequence KV streams (non-unified cache): stream s = cells [s*kvs, s*kvs + n_kv) of one buffer
++    const bool streams = !rows && K->ne[3] > 1;
++    int64_t kvs = 0;
++    if (streams) {
++        if (q8 || Q->ne[1] != 1 || K->ne[3] != Q->ne[3] || V->ne[3] != K->ne[3] || V->nb[3] != K->nb[3] ||
++            K->nb[3] % K->nb[1] != 0 || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
++            Q->nb[3] != 6 * 256 * sizeof(float)) {
++            return false;
++        }
++        kvs = (int64_t) (K->nb[3] / K->nb[1]);
++    } else if (K->ne[3] != 1) {
++        return false;
++    }
++    if (streams) {
++        n_seq = (int) Q->ne[3];
++    } else if (rows) {
+         // decode with kv_rows: one query row per slice (= sequence)
+         if (rows->type != GGML_TYPE_I32 || Q->ne[1] != 1 || rows->ne[1] != Q->ne[3] || rows->nb[0] != sizeof(int32_t) ||
+             mask->ne[0] != rows->ne[0] || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
+@@ -127,7 +142,8 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         return false;
+     }
+     const int n_kv = (int) K->ne[1];
+-    const int n_max = (int) std::min<int64_t>(N_MAX, K->view_src ? K->view_src->ne[1] : K->ne[1]);
++    const int n_max = streams ? (int) std::min<int64_t>(N_MAX, kvs)
++                              : (int) std::min<int64_t>(N_MAX, K->view_src ? K->view_src->ne[1] : K->ne[1]);
+     { static bool once = false; if (!once) { once = true; fprintf(stderr, "[sparse] n_max %d (cache cells), n_kv %d\n", n_max, n_kv); } }
+     const int ctx_per_seq = rows ? (int) rows->ne[0] : n_kv;
+     if (ctx_per_seq < min_ctx || n_kv > n_max) {
+@@ -147,12 +163,37 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         st->host_kv = attr.type == cudaMemoryTypeHost ? 1 : 0;
+     }
+     const bool cached = st->host_kv == 1;
+-    if (cached && (mode != SPARSE_IMI || q8)) {
+-        return false; // only the f16 IMI step has a tiered-KV (cached) variant
++    if (cached && q8) {
++        return false; // tiered-KV (cached) steps are f16 only
+     }
+     static const int CACHE_C = sp_env("LLAMA_IMI_CACHE_C", 32768);
+     const half * mk = (const half *) mask->data;
+     size_t mstride = mask->nb[1] / sizeof(half);
++    if (streams) {
++        {
++            std::lock_guard<std::mutex> lock(g_sp_mtx);
++            auto & fb = g_sp_full[ctx.device];
++            const size_t need = (size_t) n_seq * kvs;
++            if (fb.second < need) {
++                cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
++                CUDA_CHECK(cudaStreamIsCapturing(stream, &cs0));
++                if (cs0 != cudaStreamCaptureStatusNone) {
++                    return false;
++                }
++                if (fb.first) {
++                    CUDA_CHECK(cudaStreamSynchronize(stream));
++                    CUDA_CHECK(cudaFree(fb.first));
++                }
++                CUDA_CHECK(cudaMalloc(&fb.first, need * sizeof(half)));
++                fb.second = need;
++            }
++            st->full = fb.first;
++        }
++        CUDA_CHECK(cudaMemcpy2DAsync(st->full, kvs * sizeof(half), mask->data, mask->nb[3], (size_t) n_kv * sizeof(half), n_seq,
++                                     cudaMemcpyDeviceToDevice, stream));
++        mk = st->full;
++        mstride = 0;
++    }
+     if (rows) {
+         {
+             // one buffer per device shared by all layers (layers run sequentially on the device stream)
+@@ -203,6 +244,11 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         CUDA_CHECK(cudaMemcpyAsync(st->ws_dev, st->ws.data(), n_seq * sizeof(void *), cudaMemcpyHostToDevice, stream));
+         for (int s = 0; s < n_seq; ++s) {
+             const half * mrow = mk + (size_t) s * mstride;
++            if (streams) {
++                if (mode == SPARSE_IMI) imi_build_win  (st->ws[s], (const half *) K->data, mk, (int) (s * kvs), n_kv, 12, stream);
++                else                    quest_build_win(st->ws[s], (const half *) K->data, mk, (int) (s * kvs), n_kv, stream);
++                continue;
++            }
+             if (mode == SPARSE_IMI) {
+                 if (q8) imi_build_q8(st->ws[s], K->data, mrow, n_kv, 12, stream);
+                 else    imi_build   (st->ws[s], (const half *) K->data, mrow, n_kv, 12, stream);
+@@ -251,8 +297,13 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const float * q = (const float *) Q->data;
+     float * out = (float *) dst->data;
+     if (cached) {
+-        imi_step_batch_cached(st->ws_dev, st->cache_dev, st->cache_C, n_max, n_seq, q, (const half *) K->data, (const half *) V->data,
+-                              mk, mstride, n_kv, m_eff, W, U, scale, out, stream);
++        if (mode == SPARSE_IMI) {
++            imi_step_batch_cached(st->ws_dev, st->cache_dev, st->cache_C, n_max, n_seq, q, (const half *) K->data, (const half *) V->data,
++                                  mk, mstride, n_kv, m_eff, W, U, scale, out, stream);
++        } else {
++            quest_step_batch_cached(st->ws_dev, st->cache_dev, st->cache_C, n_max, n_seq, q, (const half *) K->data, (const half *) V->data,
++                                    mk, mstride, n_kv, PAGES, W, U, scale, out, stream);
++        }
+         return true;
+     }
+     if (n_seq == 1) {
+diff --git a/ggml/src/ggml-cuda/imi-kv.cuh b/ggml/src/ggml-cuda/imi-kv.cuh
+index 3a83ccee2..5e3aa4d2f 100644
+--- a/ggml/src/ggml-cuda/imi-kv.cuh
++++ b/ggml/src/ggml-cuda/imi-kv.cuh
+@@ -6,6 +6,7 @@ struct q8_0_blk { __half d; int8_t qs[32]; };
+ static_assert(sizeof(q8_0_blk) == 34, "q8_0 block is 34 bytes");
+ struct KVF16 {
+   const __half* p;
++  __host__ __device__ KVF16 off(int base) const { return KVF16{p + (size_t)base * 256}; }
+   __device__ __forceinline__ float at(size_t r, int c) const { return __half2float(p[r * 256 + c]); }
+   __device__ __forceinline__ float2 pair(size_t r, int x) const { return __half22float2(reinterpret_cast<const __half2*>(p + r * 256)[x]); }
+   __device__ __forceinline__ void oct(size_t r, int lane, float (&o)[8]) const {     // dims lane*8 .. lane*8+7, one 16-B load
+@@ -16,6 +17,7 @@ struct KVF16 {
+ };
+ struct KVQ8 {
+   const q8_0_blk* p;
++  __host__ __device__ KVQ8 off(int base) const { return KVQ8{p + (size_t)base * 8}; }
+   __device__ __forceinline__ float at(size_t r, int c) const { const q8_0_blk& b = p[r * 8 + (c >> 5)]; return __half2float(b.d) * (float)b.qs[c & 31]; }
+   __device__ __forceinline__ float2 pair(size_t r, int x) const {
+     const int c = 2 * x; const q8_0_blk& b = p[r * 8 + (c >> 5)]; const float d = __half2float(b.d);
+diff --git a/ggml/src/ggml-cuda/imi-lib.cu b/ggml/src/ggml-cuda/imi-lib.cu
+index 3fb1028b2..ae73545e9 100644
+--- a/ggml/src/ggml-cuda/imi-lib.cu
++++ b/ggml/src/ggml-cuda/imi-lib.cu
+@@ -26,7 +26,7 @@ struct CacheLayout {                                            // per-sequence
+     total = o;
+   }
+ };
+-struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; float tau[6], t2max[6]; unsigned long long sub[8]; int qn; void* self; };
++struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; float tau[6], t2max[6]; unsigned long long sub[8]; int qn; void* self; int base; };
+ struct Blk { int keys[32]; int rows[32]; unsigned char c1[32], c2[32], ok[32]; unsigned char pad[32]; unsigned bits; unsigned pad2[7]; };
+ static_assert(sizeof(Blk) % 32 == 0, "blk align");
+ 
+@@ -394,6 +394,10 @@ template <class KT> static void build_t(void* ws, KT K, const __half* mask, int
+   update_path(ws, K, mask, s);
+ }
+ extern "C" void imi_build(void* ws, const __half* K, const __half* mask, int n_kv, int iters, cudaStream_t s) { build_t(ws, KVF16{K}, mask, n_kv, iters, s); }
++__global__ void set_base_kernel(void* ws, int base);
++extern "C" void imi_build_win(void* ws, const __half* K, const __half* mask, int base, int n_local, int iters, cudaStream_t s) {
++  build_t(ws, KVF16{K}.off(base), mask + base, n_local, iters, s); set_base_kernel<<<1, 1, 0, s>>>(ws, base);
++}
+ extern "C" void imi_build_q8(void* ws, const void* K, const __half* mask, int n_kv, int iters, cudaStream_t s) { build_t(ws, KVQ8{(const q8_0_blk*)K}, mask, n_kv, iters, s); }
+ extern "C" void imi_step_multi(void* ws, const float* Q, int n_seq, const __half* Kp, const __half* Vp, const __half* mask, int n_kv,
+                          int M, int W, int U, float scale, float* out, cudaStream_t s) {
+@@ -493,7 +497,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   const int span = (n_kv + NB - 1) / NB;
+   // ======== phase 1: per-sequence valid counts of this block's range; (seq, head) tasks: t1/t2 + threshold tau
+   for (int sq = 0; sq < n_seq; ++sq) {
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
+     int cnt = 0, mx = -1;
+     for (int c = b * span + tid; c < min(n_kv, (b + 1) * span); c += FT) if (VALID(mask, c)) { ++cnt; mx = max(mx, c); }
+     const float tc = block_red((float)cnt, red, false), tm = block_red((float)mx, red, true);
+@@ -566,7 +570,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   stamp(st0, 1);
+   // ======== status per sequence (warp per sequence, redundant in every block): totals, hi, window cutoff, update decision
+   for (int sq = w; sq < n_seq; sq += NWARP) {
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
+     int tot = 0, hi = 0;
+     for (int i = lane; i < (int)NB; i += 32) { tot += __ldcg(&chc[i]); hi = max(hi, __ldcg(&chm[i]) + 1); }
+     for (int o = 16; o; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
+@@ -602,7 +606,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   // ======== (rare) in-launch index update, sequence by sequence (decision is uniform across blocks)
+   for (int sq = 0; sq < n_seq; ++sq) {
+     if (!s_due[sq]) continue;
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; const int hi = s_hi[sq], n_idx0 = s_nidx[sq];
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; const int hi = s_hi[sq], n_idx0 = s_nidx[sq];
+     float* ks = smem; float* sd = smem;
+     __shared__ int cid[AKF];
+     for (int h = 0; h < 2; ++h) {
+@@ -610,7 +614,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+       for (int t0 = b * AKF; t0 < hi - n_idx0; t0 += NB * AKF) {
+         if (tid < AKF) cid[tid] = t0 + tid < hi - n_idx0 ? n_idx0 + t0 + tid : -1;
+         __syncthreads();
+-        for (int x = tid; x < AKF * HD; x += FT) { const int k = x / HD, dd = x % HD, c = cid[k]; ks[k * (HD + 1) + dd] = c >= 0 ? K.at(c, h * HD + dd) : 0.f; }
++        for (int x = tid; x < AKF * HD; x += FT) { const int k = x / HD, dd = x % HD, c = cid[k]; ks[k * (HD + 1) + dd] = c >= 0 ? Ks.at(c, h * HD + dd) : 0.f; }
+         __syncthreads();
+         float acc[AKF];
+ #pragma unroll
+@@ -659,7 +663,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   {
+     const int gw = b * NWARP + w, NWT = NB * NWARP;
+     for (int sq = 0; sq < n_seq; ++sq) {                        // window + unindexed cells
+-      void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); Blk* B = B_(ws);
++      void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws); Blk* B = B_(ws);
+       const int wlo = min(s_nidx[sq], s_wcut[sq]);
+       for (int c0 = wlo + gw * 32; c0 < n_kv; c0 += NWT * 32) {
+         const int r = c0 + lane; bool nw = false;
+@@ -775,7 +779,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+         const int nm = ldi(&hd->nmiss); const unsigned ep = __ldcg(&hd->epoch);
+         int* map = reinterpret_cast<int*>(cb + CL.map); int* src = reinterpret_cast<int*>(cb + CL.src); const int* ml = reinterpret_cast<const int*>(cb + CL.mlist);
+         int* own = reinterpret_cast<int*>(cb + CL.owner); unsigned* stp = reinterpret_cast<unsigned*>(cb + CL.stamp); unsigned* ref = reinterpret_cast<unsigned*>(cb + CL.ref);
+-        uint4* sk = reinterpret_cast<uint4*>(cb + CL.sk); uint4* sv = reinterpret_cast<uint4*>(cb + CL.sv);
++        uint4* sk = reinterpret_cast<uint4*>(cb + CL.sk); uint4* sv = reinterpret_cast<uint4*>(cb + CL.sv); const KT Ks = K.off(S_(ws)->base), Vs = V.off(S_(ws)->base);
+         const int nchunk = (nm + 31) / 32;                       // warp takes 32 misses: lanes claim in parallel, then copy 4 rows at a time
+         for (int t = (gw - base % NWT + NWT) % NWT; t < nchunk; t += NWT) {
+           const int mi = t * 32 + lane; int j = -1, r = -1, sl = -1;
+@@ -798,7 +802,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+             uint4 kv[4], vv[4]; int rs[4], ss[4];
+ #pragma unroll
+             for (int q = 0; q < 4; ++q) { const int k = min(k0 + q, cnt - 1); rs[q] = __shfl_sync(0xffffffffu, r, k); ss[q] = __shfl_sync(0xffffffffu, sl, k);
+-              if (k0 + q < cnt && ss[q] >= 0) { kv[q] = *reinterpret_cast<const uint4*>(K.p + (size_t)rs[q] * D + lane * 8); vv[q] = *reinterpret_cast<const uint4*>(V.p + (size_t)rs[q] * D + lane * 8); } }
++              if (k0 + q < cnt && ss[q] >= 0) { kv[q] = *reinterpret_cast<const uint4*>(Ks.p + (size_t)rs[q] * D + lane * 8); vv[q] = *reinterpret_cast<const uint4*>(Vs.p + (size_t)rs[q] * D + lane * 8); } }
+ #pragma unroll
+             for (int q = 0; q < 4; ++q) if (k0 + q < cnt && ss[q] >= 0) { sk[(size_t)ss[q] * 32 + lane] = kv[q]; sv[(size_t)ss[q] * 32 + lane] = vv[q]; }
+           }
+@@ -817,7 +821,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+   const int bps = n_seq <= (int)NB ? (int)NB / n_seq : 1;
+   for (int sq = (n_seq <= (int)NB ? b / bps : b); sq < n_seq && (n_seq > (int)NB || b < n_seq * bps); sq += (n_seq <= (int)NB ? n_seq : (int)NB)) {
+     const int lb = n_seq <= (int)NB ? b % bps : 0;
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); Blk* B = B_(ws);
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws); Blk* B = B_(ws);
+     float* qsm = smem; float* mbuf = qsm + G * D; float* mml = mbuf + 4 * G * D;
+     __syncthreads();
+     for (int x = tid; x < G * D; x += FT) qsm[x] = Q[(size_t)sq * G * D + x] * scale;
+@@ -848,8 +852,8 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_kernel(void* const* w
+         const int sa = __shfl_sync(0xffffffffu, mysrc, jj), sb = __shfl_sync(0xffffffffu, mysrc, hb ? jj + 1 : jj);
+         const int sc_ = __shfl_sync(0xffffffffu, mysrc, hc ? jj + 2 : jj), sd = __shfl_sync(0xffffffffu, mysrc, hd ? jj + 3 : jj);
+         float ka[8], kb[8], va[8], vb[8], kc[8], kd[8], vc[8], vd[8];
+-        ld(K, csk, ra, sa, ka); ld(K, csk, rb, sb, kb); ld(K, csk, rc, sc_, kc); ld(K, csk, rd, sd, kd);
+-        ld(V, csv, ra, sa, va); ld(V, csv, rb, sb, vb); ld(V, csv, rc, sc_, vc); ld(V, csv, rd, sd, vd);
++        ld(Ks, csk, ra, sa, ka); ld(Ks, csk, rb, sb, kb); ld(Ks, csk, rc, sc_, kc); ld(Ks, csk, rd, sd, kd);
++        ld(Vs, csv, ra, sa, va); ld(Vs, csv, rb, sb, vb); ld(Vs, csv, rc, sc_, vc); ld(Vs, csv, rd, sd, vd);
+         const float ma = __half2float(mask[ra]), mb = __half2float(mask[rb]), mc = __half2float(mask[rc]), md = __half2float(mask[rd]);
+         if (lane == 0) { B[ra >> 5].bits = 0u; if (hb) B[rb >> 5].bits = 0u; if (hc) B[rc >> 5].bits = 0u; if (hd) B[rd >> 5].bits = 0u; }
+         row_update2(qsm, lane, ka, va, ma, kb, vb, hb ? mb : -INFINITY, m, l, acc);
+@@ -940,6 +944,7 @@ __global__ void __launch_bounds__(FT, IMI_MINB) fused_step_single_kernel(void* w
+   extern __shared__ float smem[];
+   __shared__ float red[32]; __shared__ int smi[32]; __shared__ int s_chunk, s_need, s_wcut;
+   State* st = S_(ws); const unsigned NB = gridDim.x; const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
++  { const int sb = st->base; mask += sb; K = K.off(sb); V = V.off(sb); }
+   constexpr int NWARP = FT / 32;
+   stamp(st, 0);
+   const int span = (n_kv + NB - 1) / NB;
+@@ -1288,6 +1293,7 @@ extern "C" int imi_fused_blocks() {
+   return g_fused_blocks;
+ }
+ __global__ void set_self_kernel(void* ws) { S_(ws)->self = ws; }
++__global__ void set_base_kernel(void* ws, int base) { S_(ws)->base = base; }
+ static void* const* self_ptr(void* ws) { return reinterpret_cast<void* const*>(reinterpret_cast<char*>(ws) + offsetof(State, self)); }
+ extern "C" void imi_step(void* ws, const float* Q, int n_seq, const __half* K, const __half* V, const __half* mask, int n_kv,
+                          int M, int W, int U, float scale, float* out, cudaStream_t s) {
+diff --git a/ggml/src/ggml-cuda/imi-lib.h b/ggml/src/ggml-cuda/imi-lib.h
+index 9c68a9b59..8d3445114 100644
+--- a/ggml/src/ggml-cuda/imi-lib.h
++++ b/ggml/src/ggml-cuda/imi-lib.h
+@@ -26,6 +26,11 @@ size_t imi_index_bytes(int n_max);
+ // assigns every valid cell below hi = 1 + (last valid cell), CSR, n_indexed = hi (stored on the device).
+ void imi_build(void* ws, const __half* K, const __half* mask, int n_kv, int iters, cudaStream_t s);
+ 
++// Per-sequence cell window (unified/streamed KV): the sequence owns cells [base, base + n_local) of K/V and of its mask row.
++// The index is built and sized for n_local cells; every later step/cache call for this ws uses n_kv = n_local and addresses
++// K/V rows and mask entries at base + local cell (mask rows keep their full-width stride). Cache: imi_cache_bytes/init(n_local, C).
++void imi_build_win(void* ws, const __half* K, const __half* mask, int base, int n_local, int iters, cudaStream_t s);
++
+ // Captured decode step (n_seq must be 1 for now). If (hi - n_indexed) >= U, assigns cells [n_indexed, hi) with the
+ // fixed codebooks and rebuilds the CSR before selecting (all on the device, early-exit kernels otherwise).
+ void imi_step(void* ws, const float* Q, int n_seq, const __half* K, const __half* V, const __half* mask, int n_kv,
+diff --git a/ggml/src/ggml-cuda/quest-lib.cu b/ggml/src/ggml-cuda/quest-lib.cu
+index 3284af6a7..900b298d2 100644
+--- a/ggml/src/ggml-cuda/quest-lib.cu
++++ b/ggml/src/ggml-cuda/quest-lib.cu
+@@ -6,7 +6,23 @@
+ #include "imi-kv.cuh"
+ namespace {
+ constexpr int D = 256, G = 6, PG = 16, CH = 128, FT = 256, MAXCHUNK = 1024, PBF = 256, NBIN = 2048, MAXSEQ = 32, NWARP = FT / 32;
+-struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; void* self; };
++struct CacheHdr { unsigned epoch, hand; int nmiss, nfb, misses_last, fb_last; unsigned long long misses_total, fb_total; unsigned full; };
++struct CacheLayout {                                            // per-sequence row cache: header, owner/stamp/ref [C], map/src/mlist [n_max], slabs
++  size_t owner, stamp, ref, map, src, mlist, sk, sv, total;
++  __host__ __device__ CacheLayout(int C, int nmax) {
++    size_t o = 256;
++    owner = o; o += ((size_t)C * 4 + 255) & ~size_t(255);
++    stamp = o; o += ((size_t)C * 4 + 255) & ~size_t(255);
++    ref = o;   o += ((size_t)C * 4 + 255) & ~size_t(255);
++    map = o;   o += ((size_t)nmax * 4 + 255) & ~size_t(255);
++    src = o;   o += ((size_t)nmax * 4 + 255) & ~size_t(255);
++    mlist = o; o += ((size_t)nmax * 4 + 255) & ~size_t(255);
++    sk = o;    o += (size_t)C * 512;
++    sv = o;    o += (size_t)C * 512;
++    total = o;
++  }
++};
++struct State { int n_indexed, hi, n_valid, wcut, due, n_rows; unsigned bar_cnt, bar_gen; unsigned long long tstamp[10]; void* self; int base; };
+ struct QBlk {                       // 32 cells = 2 pages
+   int rows[32]; unsigned bits; unsigned pv; unsigned pad[6];
+   float sc[G][2]; float pad2[4];
+@@ -66,6 +82,7 @@ __device__ int find_bin(const int* hist, int k, int* sm, int* above) {
+ 
+ 
+ __device__ __forceinline__ State* S_(void* ws) { return reinterpret_cast<State*>(ws); }
++__device__ __forceinline__ int ldi(const int* p) { return __ldcg(p); }
+ __device__ __forceinline__ int& ROWQ(void* ws, int i) { return QB(ws)[i >> 5].rows[i & 31]; }
+ __device__ __forceinline__ void dot6(const float* qsm, int lane, const float (&kk)[8], float (&s)[G]) {
+ #pragma unroll
+@@ -91,9 +108,10 @@ __device__ __forceinline__ void row_update2(const float* qsm, int lane, const fl
+   }
+ }
+ // Batched Quest step (build = 1: summarize all full pages and return).
+-template <class KT>
++template <class KT, int CACHED>
+ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_seq, const float* Q, KT K, KT V, const __half* mask0, size_t mstride,
+-                                                      int n_kv, int KP, int W, int U, float scale, float* out, int build) {
++                                                      int n_kv, int KP, int W, int U, float scale, float* out, int build,
++                                                      void* const* cache, int CC, int cnmax) {
+   extern __shared__ float smem[];
+   __shared__ float red[32]; __shared__ int smi[32];
+   __shared__ int s_tot[MAXSEQ], s_hi[MAXSEQ], s_wcut[MAXSEQ], s_nidx[MAXSEQ], s_due[MAXSEQ];
+@@ -102,17 +120,18 @@ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_se
+   const int span = (n_kv + NB - 1) / NB;
+   // ---- phase 0: per-sequence valid counts of this block's range
+   for (int sq = 0; sq < n_seq; ++sq) {
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; int* chc = P<int>(ws, O_CHK); int* chm = chc + MAXCHUNK;
+     int cnt = 0, mx = -1;
+     for (int c = b * span + tid; c < min(n_kv, (b + 1) * span); c += FT) if (VALID(mask, c)) { ++cnt; mx = max(mx, c); }
+     const float tc = block_red((float)cnt, red, false), tm = block_red((float)mx, red, true);
+     if (tid == 0) { chc[b] = (int)tc; chm[b] = (int)tm; }
+-    if (b == 0 && tid == 0) S_(ws)->n_rows = 0;
++    if (b == 0 && tid == 0) { S_(ws)->n_rows = 0;
++      if (CACHED) { CacheHdr* hd = reinterpret_cast<CacheHdr*>(cache[sq]); hd->epoch += 1; hd->nmiss = 0; hd->nfb = 0; hd->full = 0u; } }
+   }
+   grid_barrier(st0, NB);
+   // ---- status per sequence (warp per sequence)
+   for (int sq = w; sq < n_seq; sq += NWARP) {
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws); const int* chc = P<int>(ws, O_CHK); const int* chm = chc + MAXCHUNK;
+     int tot = 0, hi = 0;
+     for (int i = lane; i < (int)NB; i += 32) { tot += __ldcg(&chc[i]); hi = max(hi, __ldcg(&chm[i]) + 1); }
+     for (int o = 16; o; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
+@@ -150,10 +169,10 @@ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_se
+   for (int sq = 0; sq < n_seq; ++sq) {
+     if (!s_due[sq]) continue;
+     anydue = true;
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; const int tgt = (s_hi[sq] / PG) * PG;
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; const int tgt = (s_hi[sq] / PG) * PG;
+     for (int p = s_nidx[sq] / PG + b; p < tgt / PG; p += NB) {
+       float mx = -INFINITY, mn = INFINITY; bool any = false;
+-      for (int k = 0; k < PG; ++k) { const int c = p * PG + k; if (VALID(mask, c)) { const float v = K.at(c, tid); mx = fmaxf(mx, v); mn = fminf(mn, v); any = true; } }
++      for (int k = 0; k < PG; ++k) { const int c = p * PG + k; if (VALID(mask, c)) { const float v = Ks.at(c, tid); mx = fmaxf(mx, v); mn = fminf(mn, v); any = true; } }
+       QBlk& qq = QB(ws)[p >> 1];
+       qq.c[p & 1][tid] = __float2half(any ? 0.5f * (mx + mn) : 0.f); qq.h[p & 1][tid] = __float2half(any ? 0.5f * (mx - mn) : 0.f);
+       if (tid == 0) { if (any) atomicOr(&qq.pv, 1u << (p & 1)); else atomicAnd(&qq.pv, ~(1u << (p & 1))); }
+@@ -223,7 +242,7 @@ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_se
+   stamp(st0, 3);
+   // ---- phase 4: compaction per sequence (bits | valid cells >= min(n_indexed, wcut)), clears bits
+   for (int sq = 0; sq < n_seq; ++sq) {
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws);
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws);
+     const int NW = (n_kv + 31) / 32, wlo = min(s_nidx[sq], s_wcut[sq]);
+     for (int j0 = b * FT; j0 < NW; j0 += NB * FT) {
+       const int j = j0 + tid; unsigned word = 0;
+@@ -246,11 +265,75 @@ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_se
+   }
+   grid_barrier(st0, NB);
+   stamp(st0, 4);
++  if (CACHED) {
++    const CacheLayout CL(CC, cnmax);
++    // ---- cache phase A: resident rows stamp their slot with this step's epoch (=> not evictable this step); misses listed
++    for (int sq = 0; sq < n_seq; ++sq) {
++      void* ws = wsa[sq]; char* cb = reinterpret_cast<char*>(cache[sq]); CacheHdr* hd = reinterpret_cast<CacheHdr*>(cb);
++      int* map = reinterpret_cast<int*>(cb + CL.map); int* src = reinterpret_cast<int*>(cb + CL.src); int* ml = reinterpret_cast<int*>(cb + CL.mlist);
++      unsigned* stp = reinterpret_cast<unsigned*>(cb + CL.stamp); unsigned* ref = reinterpret_cast<unsigned*>(cb + CL.ref);
++      const unsigned ep = __ldcg(&hd->epoch); const int nr = ldi(&S_(ws)->n_rows);
++      for (int j0 = (b * NWARP + w) * 32; j0 < nr; j0 += NB * NWARP * 32) {
++        const int j = j0 + lane; bool miss = false;
++        if (j < nr) { const int r = ldi(&ROWQ(ws, j)); const int sl = __ldcg(&map[r]);
++          if (sl >= 0) { stp[sl] = ep; ref[sl] = 1u; src[j] = sl; } else { src[j] = -1; miss = true; } }
++        const unsigned bal = __ballot_sync(0xffffffffu, miss);
++        if (bal) { int base = 0; if (lane == 0) base = atomicAdd(&hd->nmiss, __popc(bal)); base = __shfl_sync(0xffffffffu, base, 0);
++          if (miss) ml[base + __popc(bal & ((1u << lane) - 1))] = j; }
++      }
++    }
++    grid_barrier(st0, NB);
++    // ---- cache phase B: warp per miss (all blocks, all sequences): claim a victim (clock, skip this epoch), copy K/V row in
++    {
++      const int gw = b * NWARP + w, NWT = NB * NWARP;
++      int base = 0;
++      for (int sq = 0; sq < n_seq; ++sq) {
++        void* ws = wsa[sq]; char* cb = reinterpret_cast<char*>(cache[sq]); CacheHdr* hd = reinterpret_cast<CacheHdr*>(cb);
++        const int nm = ldi(&hd->nmiss); const unsigned ep = __ldcg(&hd->epoch);
++        int* map = reinterpret_cast<int*>(cb + CL.map); int* src = reinterpret_cast<int*>(cb + CL.src); const int* ml = reinterpret_cast<const int*>(cb + CL.mlist);
++        int* own = reinterpret_cast<int*>(cb + CL.owner); unsigned* stp = reinterpret_cast<unsigned*>(cb + CL.stamp); unsigned* ref = reinterpret_cast<unsigned*>(cb + CL.ref);
++        uint4* sk = reinterpret_cast<uint4*>(cb + CL.sk); uint4* sv = reinterpret_cast<uint4*>(cb + CL.sv); const KT Ks = K.off(S_(ws)->base), Vs = V.off(S_(ws)->base);
++        const int nchunk = (nm + 31) / 32;                       // warp takes 32 misses: lanes claim in parallel, then copy 4 rows at a time
++        for (int t = (gw - base % NWT + NWT) % NWT; t < nchunk; t += NWT) {
++          const int mi = t * 32 + lane; int j = -1, r = -1, sl = -1;
++          if (mi < nm) { j = ldi(&ml[mi]); r = ldi(&ROWQ(ws, j));
++            if (!__ldcg(&hd->full)) {
++              for (int tries = 0; tries < 64; ++tries) {
++                const int c = (int)(atomicAdd(&hd->hand, 1u) % (unsigned)CC);
++                const unsigned sv0 = __ldcg(&stp[c]);
++                if (sv0 == ep) continue;                     // selected or claimed this step: never evict
++                if (__ldcg(&ref[c]) && atomicExch(&ref[c], 0u)) continue;   // second chance
++                if (atomicCAS(&stp[c], sv0, ep) == sv0) { sl = c; break; }
++              }
++              if (sl < 0) atomicExch(&hd->full, 1u);         // saturated: later misses read host directly
++            }
++            if (sl < 0) atomicAdd(&hd->nfb, 1);
++            else { const int o = own[sl]; if (o >= 0) atomicCAS(&map[o], sl, -1); own[sl] = r; ref[sl] = 1u; }
++          }
++          const int cnt = min(32, nm - t * 32);
++          for (int k0 = 0; k0 < cnt; k0 += 4) {                 // copy rows k0..k0+3 (16-B loads, 4 rows in flight)
++            uint4 kv[4], vv[4]; int rs[4], ss[4];
++#pragma unroll
++            for (int q = 0; q < 4; ++q) { const int k = min(k0 + q, cnt - 1); rs[q] = __shfl_sync(0xffffffffu, r, k); ss[q] = __shfl_sync(0xffffffffu, sl, k);
++              if (k0 + q < cnt && ss[q] >= 0) { kv[q] = *reinterpret_cast<const uint4*>(Ks.p + (size_t)rs[q] * D + lane * 8); vv[q] = *reinterpret_cast<const uint4*>(Vs.p + (size_t)rs[q] * D + lane * 8); } }
++#pragma unroll
++            for (int q = 0; q < 4; ++q) if (k0 + q < cnt && ss[q] >= 0) { sk[(size_t)ss[q] * 32 + lane] = kv[q]; sv[(size_t)ss[q] * 32 + lane] = vv[q]; }
++          }
++          __threadfence(); __syncwarp();
++          if (mi < nm && sl >= 0) { map[r] = sl; src[j] = sl; }
++        }
++        base += nm;
++      }
++    }
++    grid_barrier(st0, NB);
++    if (b == 0 && tid < n_seq) { CacheHdr* hd = reinterpret_cast<CacheHdr*>(cache[tid]); const int nm = hd->nmiss, nf = hd->nfb;
++      hd->misses_last = nm; hd->fb_last = nf; hd->misses_total += nm; hd->fb_total += nf; }
++  }
+   // ---- phase 5: attention (same implementation as imi_step_batch)
+   const int bps = n_seq <= (int)NB ? (int)NB / n_seq : 1;
+   for (int sq = (n_seq <= (int)NB ? b / bps : b); sq < n_seq && (n_seq > (int)NB || b < n_seq * bps); sq += (n_seq <= (int)NB ? n_seq : (int)NB)) {
+     const int lb = n_seq <= (int)NB ? b % bps : 0;
+-    void* ws = wsa[sq]; const __half* mask = mask0 + sq * mstride; State* st = S_(ws);
++    void* ws = wsa[sq]; const int sbase = S_(wsa[sq])->base; const __half* mask = mask0 + sq * mstride + sbase; const KT Ks = K.off(sbase), Vs = V.off(sbase); (void)Ks; (void)Vs; State* st = S_(ws);
+     float* qsm = smem; float* mbuf = qsm + G * D; float* mml = mbuf + 4 * G * D;
+     __syncthreads();
+     for (int x = tid; x < G * D; x += FT) qsm[x] = Q[(size_t)sq * G * D + x] * scale;
+@@ -264,11 +347,22 @@ __global__ void __launch_bounds__(FT, 1) quest_kernel(void* const* wsa, int n_se
+     const int per = (nr + NWT - 1) / NWT, r0 = min(nr, gw * per), r1 = min(nr, r0 + per);
+     for (int jb = r0; jb < r1; jb += 32) {
+       const int myrow = jb + lane < r1 ? __ldcg(&ROWQ(ws, jb + lane)) : 0, nb_ = min(32, r1 - jb);
++      int mysrc = -1; const uint4* csk = nullptr; const uint4* csv = nullptr;
++      if (CACHED) { const CacheLayout CL(CC, cnmax); char* cb = reinterpret_cast<char*>(cache[sq]);
++        csk = reinterpret_cast<const uint4*>(cb + CL.sk); csv = reinterpret_cast<const uint4*>(cb + CL.sv);
++        mysrc = jb + lane < r1 ? ldi(reinterpret_cast<const int*>(cb + CL.src) + jb + lane) : -1; }
++      auto ld = [&](const KT& X, const uint4* slab, int r, int sl, float (&o)[8]) {
++        if (CACHED && sl >= 0) { const uint4 u = __ldcg(&slab[(size_t)sl * 32 + lane]); const __half2* h2 = reinterpret_cast<const __half2*>(&u);
++#pragma unroll
++          for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h2[k]); o[2 * k] = f.x; o[2 * k + 1] = f.y; } }
++        else X.oct(r, lane, o);
++      };
+       for (int jj = 0; jj < nb_; jj += 2) {
+         const bool hb = jj + 1 < nb_;
+         const int ra = __shfl_sync(0xffffffffu, myrow, jj), rb = __shfl_sync(0xffffffffu, myrow, hb ? jj + 1 : jj);
++        const int sa = __shfl_sync(0xffffffffu, mysrc, jj), sb = __shfl_sync(0xffffffffu, mysrc, hb ? jj + 1 : jj);
+         float ka[8], kb[8], va[8], vb[8];
+-        K.oct(ra, lane, ka); K.oct(rb, lane, kb); V.oct(ra, lane, va); V.oct(rb, lane, vb);
++        ld(Ks, csk, ra, sa, ka); ld(Ks, csk, rb, sb, kb); ld(Vs, csv, ra, sa, va); ld(Vs, csv, rb, sb, vb);
+         row_update2(qsm, lane, ka, va, __half2float(mask[ra]), kb, vb, hb ? __half2float(mask[rb]) : -INFINITY, m, l, acc);
+       }
+     }
+@@ -336,12 +430,13 @@ constexpr size_t SMEM = (size_t)(5 * G * D + 4 * G * 2) * 4;
+ static_assert(SMEM >= NBIN * 4, "hist fits");
+ int g_blocks = 0;
+ __global__ void qset_self_kernel(void* ws) { reinterpret_cast<State*>(ws)->self = ws; }
++__global__ void qset_base_kernel(void* ws, int base) { reinterpret_cast<State*>(ws)->base = base; }
+ }  // namespace
+ extern "C" size_t quest_index_bytes(int n_max) { return O_QB + al((size_t)((n_max + 31) / 32) * sizeof(QBlk)); }
+ extern "C" int quest_fused_blocks() {
+   if (!g_blocks) { int dev, sms, occ, o2; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, quest_kernel<KVF16>, FT, SMEM); cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, quest_kernel<KVQ8>, FT, SMEM);
+-    occ = occ < o2 ? occ : o2; g_blocks = sms * (occ < 1 ? occ : 1); if (g_blocks > PBF) g_blocks = PBF; }
++    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, quest_kernel<KVF16, 0>, FT, SMEM); cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, quest_kernel<KVQ8, 0>, FT, SMEM);
++    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, quest_kernel<KVF16, 1>, FT, SMEM); occ = occ < o2 ? occ : o2; g_blocks = sms * (occ < 1 ? occ : 1); if (g_blocks > PBF) g_blocks = PBF; }
+   return g_blocks;
+ }
+ static void* const* qself(void* ws) { return reinterpret_cast<void* const*>(reinterpret_cast<char*>(ws) + offsetof(State, self)); }
+@@ -349,25 +444,34 @@ template <class KT> static void qbuild_t(void* ws, KT K, const __half* mask, int
+   cudaMemsetAsync(ws, 0, sizeof(State), s);
+   cudaMemsetAsync(reinterpret_cast<char*>(ws) + O_QB, 0, (size_t)((n_kv + 31) / 32) * sizeof(QBlk), s);
+   qset_self_kernel<<<1, 1, 0, s>>>(ws);
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, nullptr, K, K, mask, 0, n_kv, 1, 1, 1, 1.f, nullptr, 1);
++  quest_kernel<KT, 0><<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, nullptr, K, K, mask, 0, n_kv, 1, 1, 1, 1.f, nullptr, 1, nullptr, 0, 0);
+ }
+ extern "C" void quest_build(void* ws, const __half* K, const __half* mask, int n_kv, cudaStream_t s) { qbuild_t(ws, KVF16{K}, mask, n_kv, s); }
++extern "C" void quest_build_win(void* ws, const __half* K, const __half* mask, int base, int n_local, cudaStream_t s) {
++  qbuild_t(ws, KVF16{K}.off(base), mask + base, n_local, s); qset_base_kernel<<<1, 1, 0, s>>>(ws, base);
++}
++extern "C" void quest_step_batch_cached(void* const* ws_dev, void* const* cache_dev, int C, int n_max, int n_seq, const float* Q,
++                                        const __half* K, const __half* V, const __half* mask, size_t mask_row_stride, int n_kv,
++                                        int pages, int W, int U, float scale, float* out, cudaStream_t s) {
++  quest_kernel<KVF16, 1><<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVF16{K}, KVF16{V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0,
++                                                              cache_dev, C, n_max);
++}
+ extern "C" void quest_build_q8(void* ws, const void* K, const __half* mask, int n_kv, cudaStream_t s) { qbuild_t(ws, KVQ8{(const q8_0_blk*)K}, mask, n_kv, s); }
+ extern "C" void quest_step(void* ws, const float* Q, int n_seq, const __half* K, const __half* V, const __half* mask, int n_kv,
+                            int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  (void)n_seq; quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVF16{K}, KVF16{V}, mask, 0, n_kv, pages, W, U, scale, out, 0);
++  (void)n_seq; quest_kernel<KVF16, 0><<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVF16{K}, KVF16{V}, mask, 0, n_kv, pages, W, U, scale, out, 0, nullptr, 0, 0);
+ }
+ extern "C" void quest_step_q8(void* ws, const float* Q, int n_seq, const void* K, const void* V, const __half* mask, int n_kv,
+                               int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  (void)n_seq; quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, 0, n_kv, pages, W, U, scale, out, 0);
++  (void)n_seq; quest_kernel<KVQ8, 0><<<quest_fused_blocks(), FT, SMEM, s>>>(qself(ws), 1, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, 0, n_kv, pages, W, U, scale, out, 0, nullptr, 0, 0);
+ }
+ extern "C" void quest_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __half* K, const __half* V, const __half* mask,
+                                  size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVF16{K}, KVF16{V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0);
++  quest_kernel<KVF16, 0><<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVF16{K}, KVF16{V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0, nullptr, 0, 0);
+ }
+ extern "C" void quest_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
+                                     size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s) {
+-  quest_kernel<<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0);
++  quest_kernel<KVQ8, 0><<<quest_fused_blocks(), FT, SMEM, s>>>(ws_dev, n_seq, Q, KVQ8{(const q8_0_blk*)K}, KVQ8{(const q8_0_blk*)V}, mask, mask_row_stride, n_kv, pages, W, U, scale, out, 0, nullptr, 0, 0);
+ }
+ extern "C" void quest_debug_state(const void* ws, int out6[6]) { cudaMemcpy(out6, ws, 6 * sizeof(int), cudaMemcpyDeviceToHost); }
+ extern "C" void quest_debug_timing(const void* ws, double out_us[8]) {   // {status, update, score+select, compact, attention, combine, -, -}
+diff --git a/ggml/src/ggml-cuda/quest-lib.h b/ggml/src/ggml-cuda/quest-lib.h
+index b020fe523..1dc287e34 100644
+--- a/ggml/src/ggml-cuda/quest-lib.h
++++ b/ggml/src/ggml-cuda/quest-lib.h
+@@ -25,6 +25,12 @@ void quest_step_batch(void* const* ws_dev, int n_seq, const float* Q, const __ha
+                       size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s);
+ void quest_step_batch_q8(void* const* ws_dev, int n_seq, const float* Q, const void* K, const void* V, const __half* mask,
+                          size_t mask_row_stride, int n_kv, int pages, int W, int U, float scale, float* out, cudaStream_t s);
++// Per-sequence cell window (see imi_build_win) and tiered-KV cached step: same row cache buffers/API as IMI
++// (imi_cache_bytes / imi_cache_init, imi_cache_stats), same clock policy; a selected page is 16 consecutive rows.
++void quest_build_win(void* ws, const __half* K, const __half* mask, int base, int n_local, cudaStream_t s);
++void quest_step_batch_cached(void* const* ws_dev, void* const* cache_dev, int C, int n_max, int n_seq, const float* Q,
++                             const __half* K, const __half* V, const __half* mask, size_t mask_row_stride, int n_kv,
++                             int pages, int W, int U, float scale, float* out, cudaStream_t s);
+ int quest_fused_blocks(void);
+ void quest_debug_state(const void* ws, int out6[6]);        // {n_indexed, hi, n_valid, wcut, due, n_rows}
+ void quest_debug_timing(const void* ws, double out_us[8]);  // {status, update, score+select, compact, attention, combine, -, -}
+-- 
+2.43.0
+

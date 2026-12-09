@@ -1,0 +1,1247 @@
+From 4bd7fde2248791d9270b49c9037f80100f6ffa5a Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Wed, 18 Nov 2026 08:30:25 +0000
+Subject: [PATCH 01/36] TP4 decode optimizations for Qwen3.5-arch on 4x RTX
+ 2080 Ti
+
+- N-way (2..8 GPU) in-kernel host-staged allreduce (was 2-GPU only)
+- deferred small H2D uploads via pinned staging ring; sched input-sync dedup
+- fused Qwen3.5 gated-delta-net decode kernels (conv path, recurrence+gated norm)
+- fused residual add + rms_norm + mul (+ q8_1 hand-off to mmvq)
+- mmvq: one-row-per-warp mode for uneven K loops
+---
+ ggml/src/ggml-backend.cpp           |  16 +-
+ ggml/src/ggml-cuda/allreduce.cu     | 175 ++++++-----
+ ggml/src/ggml-cuda/ggml-cuda.cu     | 442 +++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cu          |  24 +-
+ ggml/src/ggml-cuda/qwen35-fused.cu  | 267 +++++++++++++++++
+ ggml/src/ggml-cuda/qwen35-fused.cuh |  76 +++++
+ 6 files changed, 917 insertions(+), 83 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/qwen35-fused.cu
+ create mode 100644 ggml/src/ggml-cuda/qwen35-fused.cuh
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2e2f9c036..d685331eb 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1216,6 +1216,10 @@ struct ggml_backend_sched {
+     // pipeline parallelism support
+     int n_copies;
+     int cur_copy;
++
++    // input-copy sync de-duplication: the split backend only needs to be synchronized
++    // once per split before user inputs are overwritten (copies themselves are synchronous)
++    struct ggml_backend_sched_split * input_synced_split = nullptr;
+     int next_copy;
+     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+     struct ggml_tensor ** graph_inputs;
+@@ -2115,10 +2119,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+-        } else {
+-            ggml_backend_synchronize(split_backend);
++        if (sched->input_synced_split != split) {
++            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
++            } else {
++                ggml_backend_synchronize(split_backend);
++            }
++            sched->input_synced_split = split;
+         }
+         ggml_backend_tensor_copy(input, input_cpy);
+         return;
+@@ -2215,6 +2222,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
++    sched->input_synced_split = nullptr;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 39b23bed7..fd7d7174a 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -106,20 +106,28 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
+ // blocks.  Tail elements (the leftover < ELEMS_PER_VEC at the end) are
+ // handled only by block 0 to avoid cross-block writes to the same slots.
+ // ---------------------------------------------------------------------------
++// N-way peer table passed by value to the kernel.
++template <typename T_wire>
++struct ggml_cuda_ar_peers {
++    T_wire * host[GGML_CUDA_MAX_DEVICES];     // per-rank staging slot (mapped pinned)
++    int    * arrival[GGML_CUDA_MAX_DEVICES];  // per-rank arrival token base
++};
++
++// N-way chunked kernel AllReduce.  Every rank writes its T_wire-rounded
++// contribution to its own pinned host slot, signals, waits for all peers, then
++// sums all N contributions in rank order 0..n-1 (own contribution taken from
++// local memory, rounded through T_wire).  Identical arithmetic order on every
++// rank => bit-identical results across GPUs.
+ template <typename T_dst, typename T_wire>
+-static __global__ void ggml_cuda_ar_kernel(
+-        const T_dst  *              sendbuf,
+-        T_dst        *              recvbuf,
+-        T_wire       * __restrict__ host_mine,
+-        const T_wire * __restrict__ host_other,
+-        int                         count,
+-        int *                       arrival_mine,
+-        int *                       arrival_other,
+-        int                         token) {
+-
+-    // Vector unit for the wire type, sized to the arch's widest single-instruction
+-    // copy (16 B on Volta+).  Each phase-1 iter writes one vector to host memory;
+-    // each phase-3 iter reads one and produces ELEMS_PER_VEC sums.
++static __global__ void __launch_bounds__(256) ggml_cuda_ar_kernel(
++        const T_dst  *                sendbuf,
++        T_dst        *                recvbuf,
++        const ggml_cuda_ar_peers<T_wire> peers,
++        const int                     rank,
++        const int                     n,
++        const int                     count,
++        const int                     token) {
++
+     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+     constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+ 
+@@ -131,73 +139,88 @@ static __global__ void ggml_cuda_ar_kernel(
+     const int count_vec = count / ELEMS_PER_VEC;
+     const int tail      = count_vec * ELEMS_PER_VEC;
+ 
+-    // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
+-    {
+-        for (int i = gtid; i < count_vec; i += gnt) {
+-            const int off = i * ELEMS_PER_VEC;
+-            T_wire wire[ELEMS_PER_VEC];
+-            #pragma unroll
+-            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+-                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+-            }
+-            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+-        }
+-        if (bid == 0 && tid < count - tail) {
+-            host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
++    T_wire * host_mine = peers.host[rank];
++
++    // Phase 1: publish own contribution.
++    for (int i = gtid; i < count_vec; i += gnt) {
++        const int off = i * ELEMS_PER_VEC;
++        T_wire wire[ELEMS_PER_VEC];
++#pragma unroll
++        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++            wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+         }
++        ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
++    }
++    if (bid == 0 && tid < count - tail) {
++        host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+     }
+ 
+-    // Commit this block's host writes before signalling.
+     __threadfence_system();
+     __syncthreads();
+ 
+-    // Phase 2: thread 0 of each block signals on its own arrival slot, then
+-    // spins for the matching slot from peer.  Per-block tokens mean blocks
+-    // proceed independently -- no inter-block barrier needed.
++    // Phase 2: signal, then wait for all peers (threads 0..n-1 each poll one peer).
+     if (tid == 0) {
+-        int       * my_slot    = arrival_mine  + bid * ARRIVAL_INTS;
+-        const int * other_slot = arrival_other + bid * ARRIVAL_INTS;
+-
+-        ggml_cuda_ar_signal_set(my_slot, token);
+-        __threadfence_system(); // make our signal visible system-wide
+-
++        ggml_cuda_ar_signal_set(peers.arrival[rank] + bid * ARRIVAL_INTS, token);
++        __threadfence_system();
++    }
++    if (tid < n && tid != rank) {
++        const int * other_slot = peers.arrival[tid] + bid * ARRIVAL_INTS;
+         while (ggml_cuda_ar_signal_get(other_slot) != token) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA || defined(GGML_USE_HIP)
+ #ifdef GGML_USE_HIP
+-            // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
+-            __builtin_amdgcn_s_sleep(4);
+-#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+-            __nanosleep(100);
++            __builtin_amdgcn_s_sleep(1);
++#else
++            __nanosleep(32);
++#endif
+ #else
+             NO_DEVICE_CODE;
+-#endif // GGML_USE_HIP
++#endif
+         }
+     }
+ 
+     __syncthreads();
+-
+-    // Acquire peer's host_other writes (this block's stripe of them).
+     __threadfence_system();
+ 
+-    // Phase 3: read peer's T_wire vector, cast both sides through T_wire for
+-    // bit-equivalence, sum in T_dst precision, and write back to recvbuf.
+-    {
+-        for (int i = gtid; i < count_vec; i += gnt) {
+-            const int off = i * ELEMS_PER_VEC;
+-            T_wire wire[ELEMS_PER_VEC];
+-            ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
+-            #pragma unroll
+-            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+-                const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+-                recvbuf[off + k] = ggml_cuda_cast<T_dst>(
+-                    ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
++    // Phase 3: rank-ordered sum.
++    for (int i = gtid; i < count_vec; i += gnt) {
++        const int off = i * ELEMS_PER_VEC;
++        T_wire w[GGML_CUDA_MAX_DEVICES > 8 ? 8 : GGML_CUDA_MAX_DEVICES][ELEMS_PER_VEC];
++        // issue all remote loads first for memory-level parallelism
++#pragma unroll
++        for (int r = 0; r < (GGML_CUDA_MAX_DEVICES > 8 ? 8 : GGML_CUDA_MAX_DEVICES); ++r) {
++            if (r < n && r != rank) {
++                ggml_cuda_memcpy_1<sizeof(w[r])>(w[r], &peers.host[r][off]);
+             }
+         }
+-        if (bid == 0 && tid < count - tail) {
+-            const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+-            recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(
+-                ggml_cuda_cast<float>(d_low) +
+-                ggml_cuda_cast<float>(host_other[tail + tid]));
++        float acc[ELEMS_PER_VEC];
++#pragma unroll
++        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++            acc[k] = 0.0f;
++        }
++#pragma unroll
++        for (int r = 0; r < (GGML_CUDA_MAX_DEVICES > 8 ? 8 : GGML_CUDA_MAX_DEVICES); ++r) {
++            if (r < n) {
++#pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    const float v = r == rank ? ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k]))
++                                              : ggml_cuda_cast<float>(w[r][k]);
++                    acc[k] = r == 0 ? v : acc[k] + v;
++                }
++            }
+         }
++#pragma unroll
++        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++            recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc[k]);
++        }
++    }
++    if (bid == 0 && tid < count - tail) {
++        float acc = 0.0f;
++        for (int r = 0; r < n; ++r) {
++            const float v = r == rank ? ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[tail + tid]))
++                                      : ggml_cuda_cast<float>(peers.host[r][tail + tid]);
++            acc = r == 0 ? v : acc + v;
++        }
++        recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(acc);
+     }
+ }
+ 
+@@ -231,7 +254,7 @@ static __global__ void ggml_cuda_ar_add_kernel(
+ // from AR N-2 by the time we get to AR N.  acquire_slot's
+ // cudaEventSynchronize on ev.ker for both devices makes that consumption
+ // explicit before we overwrite host_buf[slot] for the new AR.
+-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
++static constexpr int GGML_CUDA_AR_POOL_SIZE = 16;
+ 
+ // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
+ // Larger tensors are reduced by issuing multiple chunked launches.
+@@ -399,8 +422,8 @@ static void ggml_cuda_ar_wait_for_compute(
+ 
+ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
+ 
+-    if (n_devices != 2) {
+-        GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
++    if (n_devices < 2 || n_devices > 8) {
++        GGML_LOG_DEBUG("%s: internal AllReduce supports 2..8 devices (got %zu); "
+                        "falling back\n", __func__, n_devices);
+         return nullptr;
+     }
+@@ -752,7 +775,7 @@ bool ggml_cuda_ar_allreduce(
+     GGML_ASSERT(p != nullptr);
+ 
+     const int n = p->n_devices;
+-    GGML_ASSERT(n == 2);
++    GGML_ASSERT(n >= 2 && n <= 8);
+ 
+     const ggml_type input_type = tensors[0]->type;
+     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
+@@ -785,6 +808,7 @@ bool ggml_cuda_ar_allreduce(
+     // type's actual byte count.  No upper bound: copy_outer slices reductions
+     // larger than copy_bytes into copy_bytes-sized pieces.
+     const bool use_copy_engine =
++        n == 2 &&
+         p->copy_threshold > 0 &&
+         nbytes >= p->copy_threshold;
+ 
+@@ -906,7 +930,6 @@ bool ggml_cuda_ar_allreduce(
+             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+ 
+             for (int i = 0; i < n; ++i) {
+-                const int peer = 1 - i;  // valid for n == 2 only
+                 ggml_cuda_set_device(p->devices[i]);
+                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+@@ -922,15 +945,19 @@ bool ggml_cuda_ar_allreduce(
+                 }
+ 
+ #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
+-                ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+-                    reinterpret_cast<const T_dst *>(data), \
+-                    reinterpret_cast<T_dst *>(data), \
+-                    reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
+-                    reinterpret_cast<const T_wire *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes), \
+-                    static_cast<int>(chunk_elems), \
+-                    ggml_cuda_ar_arrival_ptr(p, slot, i), \
+-                    ggml_cuda_ar_arrival_ptr(p, slot, peer), \
+-                    token)
++                do { \
++                    ggml_cuda_ar_peers<T_wire> peers_tbl{}; \
++                    for (int r = 0; r < n; ++r) { \
++                        peers_tbl.host[r]    = reinterpret_cast<T_wire *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes); \
++                        peers_tbl.arrival[r] = ggml_cuda_ar_arrival_ptr(p, slot, r); \
++                    } \
++                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
++                        reinterpret_cast<const T_dst *>(data), \
++                        reinterpret_cast<T_dst *>(data), \
++                        peers_tbl, i, n, \
++                        static_cast<int>(chunk_elems), \
++                        token); \
++                } while (0)
+ 
+                 if (use_bf16) {
+                     GGML_ASSERT(input_type == GGML_TYPE_F32);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index cc3ce73d0..adbb3a7fd 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-backend-impl.h"
+ 
+ #include "ggml-cuda/allreduce.cuh"
++#include "ggml-cuda/qwen35-fused.cuh"
+ #include "ggml-cuda/common.cuh"
+ #include "ggml-cuda/graph.cuh"
+ #include "ggml-cuda/acc.cuh"
+@@ -1000,10 +1001,74 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
++// Deferred small H2D uploads.
++//
++// Small copies from *pageable* host memory are staged by the driver before
++// cudaMemcpyAsync returns, so the source buffer may be reused immediately and
++// the host-side cudaStreamSynchronize is unnecessary.  Instead of blocking, we
++// record an event per device and make the next consumer stream on that device
++// wait for it on the GPU.  With tensor parallelism every input tensor is
++// mirrored to all devices, so this turns N_inputs*N_devices serial host round
++// trips per token into zero.
++static constexpr size_t GGML_CUDA_DEFERRED_UPLOAD_MAX   = 64 * 1024;
++static constexpr int    GGML_CUDA_DEFERRED_UPLOAD_SLOTS = 64;
++
++struct ggml_cuda_pending_uploads {
++    std::mutex  mtx;
++    cudaEvent_t ev[GGML_CUDA_MAX_DEVICES]      = {};
++    bool        pending[GGML_CUDA_MAX_DEVICES] = {};
++    // per-device pinned staging ring: the source is memcpy'd here synchronously,
++    // so the caller may reuse its buffer as soon as set_tensor returns
++    char *      ring[GGML_CUDA_MAX_DEVICES]                                  = {};
++    cudaEvent_t slot_ev[GGML_CUDA_MAX_DEVICES][GGML_CUDA_DEFERRED_UPLOAD_SLOTS] = {};
++    bool        slot_used[GGML_CUDA_MAX_DEVICES][GGML_CUDA_DEFERRED_UPLOAD_SLOTS] = {};
++    int         next_slot[GGML_CUDA_MAX_DEVICES] = {};
++};
++
++static ggml_cuda_pending_uploads & ggml_cuda_pending_uploads_get() {
++    static ggml_cuda_pending_uploads p;
++    return p;
++}
++
++static void ggml_cuda_pending_uploads_wait(int device, cudaStream_t stream) {
++    auto & p = ggml_cuda_pending_uploads_get();
++    std::lock_guard<std::mutex> lock(p.mtx);
++    if (p.pending[device]) {
++        CUDA_CHECK(cudaStreamWaitEvent(stream, p.ev[device], 0));
++        p.pending[device] = false;
++    }
++}
++
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    static const bool deferred_enabled = getenv("GGML_CUDA_NO_DEFERRED_UPLOAD") == nullptr;
++    if (deferred_enabled && size <= GGML_CUDA_DEFERRED_UPLOAD_MAX) {
++        auto & p = ggml_cuda_pending_uploads_get();
++        std::lock_guard<std::mutex> lock(p.mtx);
++        const int dev = ctx->device;
++        if (p.ring[dev] == nullptr) {
++            CUDA_CHECK(cudaHostAlloc((void **) &p.ring[dev], GGML_CUDA_DEFERRED_UPLOAD_MAX * GGML_CUDA_DEFERRED_UPLOAD_SLOTS, cudaHostAllocPortable));
++            CUDA_CHECK(cudaEventCreateWithFlags(&p.ev[dev], cudaEventDisableTiming));
++            for (int i = 0; i < GGML_CUDA_DEFERRED_UPLOAD_SLOTS; ++i) {
++                CUDA_CHECK(cudaEventCreateWithFlags(&p.slot_ev[dev][i], cudaEventDisableTiming));
++            }
++        }
++        const int slot = p.next_slot[dev];
++        p.next_slot[dev] = (slot + 1) % GGML_CUDA_DEFERRED_UPLOAD_SLOTS;
++        if (p.slot_used[dev][slot]) {
++            CUDA_CHECK(cudaEventSynchronize(p.slot_ev[dev][slot])); // normally long complete
++        }
++        char * staging = p.ring[dev] + (size_t) slot * GGML_CUDA_DEFERRED_UPLOAD_MAX;
++        memcpy(staging, data, size);
++        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, staging, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
++        CUDA_CHECK(cudaEventRecord(p.slot_ev[dev][slot], cudaStreamPerThread));
++        p.slot_used[dev][slot] = true;
++        CUDA_CHECK(cudaEventRecord(p.ev[dev], cudaStreamPerThread));
++        p.pending[dev] = true;
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1408,7 +1473,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+ 
+     const size_t n_backends = comm_ctx->backends.size();
+-    GGML_ASSERT(n_backends == 2);
++    GGML_ASSERT(n_backends >= 2 && n_backends <= 8);
+     GGML_ASSERT(tensors[0] != nullptr);
+ 
+     const int64_t   ne   = ggml_nelements(tensors[0]);
+@@ -3109,6 +3174,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    ggml_cuda_pending_uploads_wait(cuda_ctx->device, cuda_ctx->stream());
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+ }
+ 
+@@ -3118,6 +3184,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    ggml_cuda_pending_uploads_wait(cuda_ctx->device, cuda_ctx->stream());
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -3169,6 +3236,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         return false;
+     }
+ 
++    ggml_cuda_pending_uploads_wait(cuda_ctx_src->device, cuda_ctx_src->stream());
++
+     if (backend_src != backend_dst) {
+         // copy on src stream
+         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
+@@ -4352,6 +4421,342 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
++// ---------------------------------------------------------------------------
++// Qwen3.5 gated-delta-net single-token decode fusions (see qwen35-fused.cuh)
++// ---------------------------------------------------------------------------
++static bool q35_fusion_enabled() {
++    static const bool enabled = getenv("GGML_CUDA_NO_Q35_FUSION") == nullptr;
++    return enabled;
++}
++
++static const ggml_tensor * q35_base(const ggml_tensor * t) {
++    while (t->view_src) {
++        t = t->view_src;
++    }
++    return t;
++}
++
++// true if any node after `end` reads t (directly or through a view), or t is a graph output
++static bool q35_used_after(const ggml_cgraph * g, int end, const ggml_tensor * t) {
++    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
++        return true;
++    }
++    for (int j = end + 1; j < g->n_nodes; ++j) {
++        const ggml_tensor * n = g->nodes[j];
++        for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
++            if (q35_base(n->src[s]) == t) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static bool q35_is_f32_contig(const ggml_tensor * t) {
++    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
++}
++
++static bool q35_is_unary(const ggml_tensor * t, ggml_unary_op op) {
++    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op;
++}
++
++// F_A: starts at CONCAT(conv_state, x)
++static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
++    ggml_tensor * cat = g->nodes[i];
++    if (cat->op != GGML_OP_CONCAT || cat->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cat, 0) != 0 ||
++        cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 || !ggml_is_contiguous(cat)) {
++        return 0;
++    }
++    const int64_t C  = cat->ne[1];
++    ggml_tensor * st = cat->src[0];
++    ggml_tensor * xx = cat->src[1];
++    if (st->ne[0] != 3 || st->ne[1] != C || !q35_is_f32_contig(st) || xx->type != GGML_TYPE_F32 ||
++        xx->ne[0] != 1 || xx->ne[1] != C || xx->ne[2] != 1 || xx->ne[3] != 1 || C % 128 != 0) {
++        return 0;
++    }
++
++    ggml_tensor * cpy = nullptr, * conv = nullptr, * silu = nullptr;
++    ggml_tensor * rn[2] = { nullptr, nullptr }, * sc[2] = { nullptr, nullptr };
++    int n_rn = 0, n_sc = 0, end = -1;
++    std::vector<ggml_tensor *> passthrough;
++
++    for (int j = i + 1; j < g->n_nodes && j < i + 48; ++j) {
++        ggml_tensor * n = g->nodes[j];
++        if (ggml_cuda_is_view_or_noop(n)) {
++            continue;
++        }
++        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            return 0;
++        }
++        if (!cpy && n->op == GGML_OP_CPY && n->src[0]->view_src == cat) {
++            cpy = n;
++            continue;
++        }
++        if (!conv && n->op == GGML_OP_SSM_CONV && n->src[0] == cat) {
++            conv = n;
++            continue;
++        }
++        if (conv && !silu && q35_is_unary(n, GGML_UNARY_OP_SILU) && n->src[0] == conv) {
++            silu = n;
++            continue;
++        }
++        if (silu && n->op == GGML_OP_RMS_NORM && n_rn == n_sc && n_rn < 2 && n->src[0]->view_src == silu) {
++            rn[n_rn++] = n;
++            continue;
++        }
++        if (n_rn > n_sc && n->op == GGML_OP_SCALE && n->src[0] == rn[n_sc]) {
++            sc[n_sc++] = n;
++            if (n_sc == 2) {
++                end = j;
++                break;
++            }
++            continue;
++        }
++        // unrelated node in the window: allow only simple ops that do not touch the chain
++        if (n->op == GGML_OP_GET_ROWS || n->op == GGML_OP_CPY || n->op == GGML_OP_SCALE) {
++            // passthrough nodes run *after* the fused kernel, so they must only read leaves / inputs
++            // (never graph intermediates, whose memory the allocator may hand to a chain output)
++            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
++                const ggml_tensor * b = q35_base(n->src[s]);
++                if (b->op != GGML_OP_NONE && !(b->flags & GGML_TENSOR_FLAG_INPUT)) {
++                    return 0;
++                }
++            }
++            passthrough.push_back(n);
++            continue;
++        }
++        return 0;
++    }
++    if (end < 0 || !cpy || !conv || !silu) {
++        return 0;
++    }
++
++    // cpy: new conv state = conv_input[:, 1:4]
++    const ggml_tensor * cv = cpy->src[0];
++    const ggml_tensor * cd = cpy->src[1];
++    if (cv->view_offs != sizeof(float) || cv->ne[0] != 3 || cv->ne[1] != C || cv->nb[1] != 4 * sizeof(float) ||
++        !q35_is_f32_contig(cd) || ggml_nelements(cd) != 3 * C) {
++        return 0;
++    }
++    // conv
++    const ggml_tensor * w = conv->src[1];
++    if (conv->src[2] != nullptr || !q35_is_f32_contig(w) || w->ne[0] != 4 || w->ne[1] != C ||
++        conv->ne[0] != C || conv->ne[1] != 1 || !q35_is_f32_contig(silu) || silu->ne[0] != C) {
++        return 0;
++    }
++    // norms
++    const int64_t Dk = rn[0]->ne[0];
++    const int64_t Hk = rn[0]->ne[1];
++    for (int k = 0; k < 2; ++k) {
++        const ggml_tensor * v = rn[k]->src[0];
++        if (v->ne[0] != Dk || v->ne[1] != Hk || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
++            v->nb[1] != (size_t) Dk * sizeof(float) || v->view_offs != (size_t) k * Dk * Hk * sizeof(float) ||
++            !q35_is_f32_contig(sc[k]) || sc[k]->ne[0] != Dk || sc[k]->ne[1] != Hk) {
++            return 0;
++        }
++    }
++    if (Dk != 128 || (Dk * Hk) % 128 != 0 || 2 * Dk * Hk > C) {
++        return 0;
++    }
++    if (q35_used_after(g, end, cat) || q35_used_after(g, end, conv) ||
++        q35_used_after(g, end, rn[0]) || q35_used_after(g, end, rn[1])) {
++        return 0;
++    }
++
++    ggml_cuda_q35_conv_args a;
++    a.conv_state = (const float *) st->data;
++    a.x          = (const float *) xx->data;
++    a.x_stride   = xx->nb[1] / sizeof(float);
++    a.conv_w     = (const float *) w->data;
++    a.new_state  = (float *) cd->data;
++    a.silu_out   = (float *) silu->data;
++    a.q_out      = (float *) sc[0]->data;
++    a.k_out      = (float *) sc[1]->data;
++    a.C  = (int) C;
++    a.Dk = (int) Dk;
++    a.Hk = (int) Hk;
++    a.eps_q   = ggml_get_op_params_f32(rn[0], 0);
++    a.scale_q = ggml_get_op_params_f32(sc[0], 0);
++    a.bias_q  = ggml_get_op_params_f32(sc[0], 1);
++    a.eps_k   = ggml_get_op_params_f32(rn[1], 0);
++    a.scale_k = ggml_get_op_params_f32(sc[1], 0);
++    a.bias_k  = ggml_get_op_params_f32(sc[1], 1);
++    ggml_cuda_q35_conv_launch(a, ctx->stream());
++    // chain inputs (e.g. the gathered conv state) may share memory with passthrough outputs
++    // allocated later in the graph, so passthrough nodes must run after the fused kernel
++    for (ggml_tensor * n : passthrough) {
++        ggml_cuda_compute_forward(*ctx, n);
++    }
++    return end - i;
++}
++
++// F_B: starts at ADD(alpha, dt_bias)
++static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
++    ggml_tensor * add = g->nodes[i];
++    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || add->ne[1] != 1 || add->ne[2] != 1 || add->ne[3] != 1) {
++        return 0;
++    }
++    const int64_t H = add->ne[0];
++
++    ggml_tensor * sp = nullptr, * gm = nullptr, * sig = nullptr, * gdn = nullptr, * cpy = nullptr;
++    ggml_tensor * rn = nullptr, * mw = nullptr, * sz = nullptr, * out = nullptr;
++    int gdn_idx = -1, cpy_idx = -1, end = -1;
++
++    for (int j = i + 1; j < g->n_nodes && j < i + 40; ++j) {
++        ggml_tensor * n = g->nodes[j];
++        if (ggml_cuda_is_view_or_noop(n)) {
++            continue;
++        }
++        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            return 0;
++        }
++        if (!sp && q35_is_unary(n, GGML_UNARY_OP_SOFTPLUS) && n->src[0] == add) { sp = n; continue; }
++        if (sp && !gm && n->op == GGML_OP_MUL && n->src[0] == sp) { gm = n; continue; }
++        if (!sig && q35_is_unary(n, GGML_UNARY_OP_SIGMOID) && !gdn) { sig = n; continue; }
++        if (gm && sig && !gdn && n->op == GGML_OP_GATED_DELTA_NET) { gdn = n; gdn_idx = j; continue; }
++        if (gdn && !cpy && n->op == GGML_OP_CPY) { cpy = n; cpy_idx = j; continue; }
++        if (cpy && !rn && n->op == GGML_OP_RMS_NORM && n->src[0]->view_src == gdn) { rn = n; continue; }
++        if (rn && !mw && n->op == GGML_OP_MUL && n->src[0] == rn) { mw = n; continue; }
++        if (cpy && !sz && q35_is_unary(n, GGML_UNARY_OP_SILU)) { sz = n; continue; }
++        if (mw && sz && n->op == GGML_OP_MUL && n->src[0] == mw && n->src[1] == sz) { out = n; end = j; break; }
++        return 0;
++    }
++    if (end < 0) {
++        return 0;
++    }
++
++    // gdn checks
++    const ggml_tensor * q  = gdn->src[0];
++    const ggml_tensor * k  = gdn->src[1];
++    const ggml_tensor * v  = gdn->src[2];
++    const ggml_tensor * ga = gdn->src[3];
++    const ggml_tensor * be = gdn->src[4];
++    const ggml_tensor * s  = gdn->src[5];
++    const int64_t S_v = v->ne[0];
++    const int64_t Hk  = q->ne[1];
++    if (S_v != 128 || v->ne[1] != H || v->ne[2] != 1 || v->ne[3] != 1 || q->ne[0] != 128 || q->ne[2] != 1 || q->ne[3] != 1 ||
++        !ggml_are_same_shape(q, k) || !ggml_are_same_stride(q, k) || q->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
++        H % Hk != 0 || ga->ne[0] != 1 || q35_base(ga) != gm || be != sig || ggml_get_op_params_i32(gdn, 0) > 1 ||
++        !q35_is_f32_contig(s) || ggml_nelements(s) != S_v * S_v * H || gdn->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    ggml_cuda_gated_delta_net_fused_cache cache;
++    if (ggml_cuda_try_gdn_cache_fusion(g, gdn_idx, cache) != cpy_idx - gdn_idx) {
++        return 0;
++    }
++    // gate inputs
++    const ggml_tensor * alpha = add->src[0];
++    const ggml_tensor * dt    = add->src[1];
++    const ggml_tensor * A     = gm->src[1];
++    const ggml_tensor * braw  = sig->src[0];
++    if (alpha->type != GGML_TYPE_F32 || alpha->nb[0] != sizeof(float) || !q35_is_f32_contig(dt) || ggml_nelements(dt) != H ||
++        !q35_is_f32_contig(A) || ggml_nelements(A) != H || braw->type != GGML_TYPE_F32 || ggml_nelements(braw) != H ||
++        braw->ne[0] != 1 || braw->ne[1] != H || !ggml_is_contiguous(add) || !ggml_is_contiguous(sp) || !ggml_is_contiguous(gm)) {
++        return 0;
++    }
++    // epilogue inputs
++    const ggml_tensor * av = rn->src[0];
++    const ggml_tensor * nw = mw->src[1];
++    const ggml_tensor * zv = sz->src[0];
++    if (av->view_offs != 0 || av->ne[0] != S_v || av->ne[1] != H || av->nb[1] != (size_t) S_v * sizeof(float) ||
++        !q35_is_f32_contig(nw) || ggml_nelements(nw) != S_v || zv->type != GGML_TYPE_F32 || zv->ne[0] != S_v ||
++        zv->ne[1] != H || zv->nb[0] != sizeof(float) || !q35_is_f32_contig(out) || ggml_nelements(out) != S_v * H) {
++        return 0;
++    }
++    const ggml_tensor * chain[] = { add, sp, gm, sig, rn, mw, sz };
++    for (const ggml_tensor * c : chain) {
++        if (q35_used_after(g, end, c)) {
++            return 0;
++        }
++    }
++    // gdn attention part must not be consumed after the fused range (state tail goes to the cache)
++    if (q35_used_after(g, end, gdn)) {
++        return 0;
++    }
++
++    ggml_cuda_q35_gdn_args a;
++    a.q = (const float *) q->data;
++    a.k = (const float *) k->data;
++    a.v = (const float *) v->data;
++    a.sq1 = q->nb[1] / sizeof(float);
++    a.sv1 = v->nb[1] / sizeof(float);
++    a.alpha = (const float *) alpha->data;
++    a.dt_bias = (const float *) dt->data;
++    a.ssm_a = (const float *) A->data;
++    a.beta_raw = (const float *) braw->data;
++    a.beta_stride = braw->nb[1] / sizeof(float);
++    a.state_in = (const float *) s->data;
++    a.state_out = cache.data;
++    a.attn = (float *) gdn->data;
++    a.norm_w = (const float *) nw->data;
++    a.z = (const float *) zv->data;
++    a.sz1 = zv->nb[1] / sizeof(float);
++    a.out = (float *) out->data;
++    a.H = (int) H;
++    a.Hk = (int) Hk;
++    a.eps = ggml_get_op_params_f32(rn, 0);
++    ggml_cuda_q35_gdn_launch(a, ctx->device, ctx->stream());
++    return end - i;
++}
++
++
++// F_C: starts at ADD(a, b) [residual] followed by RMS_NORM -> MUL(w)
++static int q35_try_add_rms_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
++    ggml_tensor * add = g->nodes[i];
++    if (add->op != GGML_OP_ADD || !q35_is_f32_contig(add) || add->ne[1] != 1 || add->ne[2] != 1 || add->ne[3] != 1) {
++        return 0;
++    }
++    const int64_t n = add->ne[0];
++    const ggml_tensor * a = add->src[0];
++    const ggml_tensor * b = add->src[1];
++    if (n % 32 != 0 || n > 8192 || !q35_is_f32_contig(a) || !q35_is_f32_contig(b) || !ggml_are_same_shape(a, b) ||
++        !ggml_are_same_shape(a, add)) {
++        return 0;
++    }
++    int j1 = -1, j2 = -1;
++    for (int j = i + 1; j < g->n_nodes; ++j) {
++        if (ggml_cuda_is_view_or_noop(g->nodes[j])) {
++            continue;
++        }
++        if (j1 < 0) { j1 = j; continue; }
++        j2 = j;
++        break;
++    }
++    if (j1 < 0 || j2 < 0) {
++        return 0;
++    }
++    ggml_tensor * rms = g->nodes[j1];
++    ggml_tensor * mul = g->nodes[j2];
++    if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != add || mul->op != GGML_OP_MUL || mul->src[0] != rms ||
++        !q35_is_f32_contig(mul) || !ggml_are_same_shape(mul, add) || !q35_is_f32_contig(mul->src[1]) ||
++        ggml_nelements(mul->src[1]) != n || (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++        (mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || q35_used_after(g, j2, rms)) {
++        return 0;
++    }
++    // aligned float4 access
++    if (((uintptr_t) a->data | (uintptr_t) b->data | (uintptr_t) add->data | (uintptr_t) mul->data |
++         (uintptr_t) mul->src[1]->data) & 15) {
++        return 0;
++    }
++    ggml_cuda_add_rms_args p;
++    p.a = (const float *) a->data;
++    p.b = (const float *) b->data;
++    p.w = (const float *) mul->src[1]->data;
++    p.sum_out  = (float *) add->data;
++    p.norm_out = (float *) mul->data;
++    p.q8_out   = nullptr;
++    p.n   = (int) n;
++    p.eps = ggml_get_op_params_f32(rms, 0);
++    ggml_cuda_preq_slot & pq = ggml_cuda_preq_get(ctx->device);
++    static const bool no_preq = getenv("GGML_CUDA_NO_PREQ") != nullptr;
++    if (!no_preq && n % MATRIX_ROW_PADDING == 0 && pq.buf != nullptr && (size_t) (n / QK8_1) * sizeof(block_q8_1) <= pq.cap) {
++        p.q8_out = pq.buf;
++        pq.key   = mul;
++    }
++    ggml_cuda_add_rms_launch(p, ctx->stream());
++    return j2 - i;
++}
++
+ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ 
+     if (ggml_cuda_fusion_disabled()) {
+@@ -4360,6 +4765,30 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (q35_fusion_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
++        static const bool no_conv = getenv("GGML_CUDA_NO_Q35_CONV") != nullptr;
++        static const bool no_gdn  = getenv("GGML_CUDA_NO_Q35_GDN") != nullptr;
++        if (node->op == GGML_OP_CONCAT && !no_conv) {
++            const int skip = q35_try_conv_fusion(cuda_ctx, cgraph, i);
++            if (skip > 0) {
++                return skip;
++            }
++        }
++        if (node->op == GGML_OP_ADD && !no_gdn) {
++            const int skip = q35_try_gdn_fusion(cuda_ctx, cgraph, i);
++            if (skip > 0) {
++                return skip;
++            }
++        }
++        static const bool no_addrms = getenv("GGML_CUDA_NO_ADDRMS") != nullptr;
++        if (node->op == GGML_OP_ADD && !no_addrms) {
++            const int skip = q35_try_add_rms_fusion(cuda_ctx, cgraph, i);
++            if (skip > 0) {
++                return skip;
++            }
++        }
++    }
++
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+@@ -5436,6 +5865,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    ggml_cuda_pending_uploads_wait(cuda_ctx->device, cuda_ctx->stream());
++    {
++        // reset the pre-quantized activation slot (allocated here, outside any graph capture)
++        ggml_cuda_preq_slot & pq = ggml_cuda_preq_get(cuda_ctx->device);
++        pq.key = nullptr;
++        if (pq.buf == nullptr) {
++            pq.cap = 64 * 1024;
++            CUDA_CHECK(cudaMalloc(&pq.buf, pq.cap));
++        }
++    }
++
+ 
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 9118fbd55..57ab3a38b 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,4 +1,5 @@
+ #include "mmvq.cuh"
++#include "qwen35-fused.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+@@ -1149,6 +1150,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
++        // one row per warp also avoids a partially idle last K iteration when the row length does not
++        // divide evenly by the block-wide K step (e.g. K=1536 or K=4352 for Q8_0 with 4 warps)
++        static const int tail_mode = getenv("GGML_MMVQ_TAIL_SMALLK") ? atoi(getenv("GGML_MMVQ_TAIL_SMALLK")) : 1;
++        if (tail_mode && !use && nwarps > 1 && c_ncols_dst == 1 && !has_ids &&
++                blocks_per_row_x % (nwarps * blocks_per_iter_1warp) != 0 &&
++                (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0)) {
++            use = true;
++        }
+ 
+         constexpr std::array<ggml_type, 2> iq_slow_turing = {
+             GGML_TYPE_IQ3_XXS,
+@@ -1554,12 +1563,19 @@ void ggml_cuda_mul_mat_vec_q(
+     }
+ 
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+-    {
++    // activation already quantized by a fused producer kernel (see qwen35-fused.cuh)?
++    const ggml_cuda_preq_slot & pq = ggml_cuda_preq_get(ctx.device);
++    const bool use_preq = pq.key != nullptr && pq.key == src1 && ids == nullptr &&
++                          ne11 == 1 && ne12 == 1 && ne13 == 1 && ne10_padded == ne10;
++    ggml_cuda_pool_alloc<char> src1_q8_1_alloc(ctx.pool());
++    const char * src1_q8_1_ptr = (const char *) pq.buf;
++    if (!use_preq) {
++        src1_q8_1_alloc.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
++        src1_q8_1_ptr = src1_q8_1_alloc.get();
+         const int64_t s11 = src1->nb[1] / ts_src1;
+         const int64_t s12 = src1->nb[2] / ts_src1;
+         const int64_t s13 = src1->nb[3] / ts_src1;
+-        quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++        quantize_row_q8_1_cuda(src1_d, src1_q8_1_alloc.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+     }
+ 
+     const int64_t s01 = src0->nb[1] / ts_src0;
+@@ -1585,7 +1601,7 @@ void ggml_cuda_mul_mat_vec_q(
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
+     mul_mat_vec_q_switch_type(
+-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
++        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cu b/ggml/src/ggml-cuda/qwen35-fused.cu
+new file mode 100644
+index 000000000..34214bf2b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen35-fused.cu
+@@ -0,0 +1,267 @@
++#include "qwen35-fused.cuh"
++
++// ---------------------------------------------------------------------------
++// F_A: conv path. One thread per channel, 128 channels per block. Blocks whose
++// channel range is a q or k head additionally do the per-head L2 (rms) norm.
++// ---------------------------------------------------------------------------
++static __global__ void __launch_bounds__(128) q35_conv_kernel(const ggml_cuda_q35_conv_args a) {
++    const int c = blockIdx.x * 128 + threadIdx.x;
++
++    const float s0 = a.conv_state[c * 3 + 0];
++    const float s1 = a.conv_state[c * 3 + 1];
++    const float s2 = a.conv_state[c * 3 + 2];
++    const float xv = a.x[(int64_t) c * a.x_stride];
++
++    const float4 w = *(const float4 *) (a.conv_w + c * 4);
++
++    // same accumulation order as ssm_conv_f32 (j = 0..3)
++    float sumf = 0.0f;
++    sumf += s0 * w.x;
++    sumf += s1 * w.y;
++    sumf += s2 * w.z;
++    sumf += xv * w.w;
++    const float y = sumf / (1.0f + expf(-sumf));
++
++    a.new_state[c * 3 + 0] = s1;
++    a.new_state[c * 3 + 1] = s2;
++    a.new_state[c * 3 + 2] = xv;
++    a.silu_out[c] = y;
++
++    const int qk = a.Dk * a.Hk;
++    const int c0 = blockIdx.x * 128;
++    if (c0 >= 2 * qk) {
++        return;
++    }
++
++    // block-wide sum of squares (Dk == 128 == blockDim.x, so one block == one head)
++    float sq = y * y;
++    sq = warp_reduce_sum(sq);
++    __shared__ float red[4];
++    if ((threadIdx.x & 31) == 0) {
++        red[threadIdx.x >> 5] = sq;
++    }
++    __syncthreads();
++    const float tot = red[0] + red[1] + red[2] + red[3];
++
++    if (c0 < qk) {
++        const float sc = rsqrtf(tot / a.Dk + a.eps_q);
++        a.q_out[c] = (y * sc) * a.scale_q + a.bias_q;
++    } else {
++        const float sc = rsqrtf(tot / a.Dk + a.eps_k);
++        a.k_out[c - qk] = (y * sc) * a.scale_k + a.bias_k;
++    }
++}
++
++void ggml_cuda_q35_conv_launch(const ggml_cuda_q35_conv_args & args, cudaStream_t stream) {
++    GGML_ASSERT(args.C % 128 == 0 && args.Dk == 128);
++    q35_conv_kernel<<<args.C / 128, 128, 0, stream>>>(args);
++}
++
++// ---------------------------------------------------------------------------
++// F_B: gated delta net for a single token / sequence with fused gate prologue
++// and per-head gated-RMS-norm epilogue (performed by the last block of each head).
++// Core math mirrors gated_delta_net_cuda<128, false, false> exactly.
++// ---------------------------------------------------------------------------
++static constexpr int Q35_SV            = 128;
++static constexpr int Q35_COLS_PER_WARP = 4;
++static constexpr int Q35_LANES_PER_COL = 32 / Q35_COLS_PER_WARP;      // 8
++static constexpr int Q35_ROWS_PER_LANE = Q35_SV / Q35_LANES_PER_COL;  // 16
++static constexpr int Q35_NUM_WARPS     = 4;
++static constexpr int Q35_COLS_PER_CTA  = Q35_COLS_PER_WARP * Q35_NUM_WARPS; // 16
++static constexpr int Q35_CTAS_PER_HEAD = Q35_SV / Q35_COLS_PER_CTA;         // 8
++
++static __global__ void __launch_bounds__(32 * Q35_NUM_WARPS, 2)
++q35_gdn_kernel(const ggml_cuda_q35_gdn_args a, unsigned int * counters) {
++    const int h           = blockIdx.x;
++    const int lane        = threadIdx.x;
++    const int col_in_warp = lane / Q35_LANES_PER_COL;
++    const int lane_in_col = lane - col_in_warp * Q35_LANES_PER_COL;
++    const int col         = (blockIdx.z * Q35_NUM_WARPS + threadIdx.y) * Q35_COLS_PER_WARP + col_in_warp;
++    const int hk          = h % a.Hk;
++
++    // ---- prologue: gate & beta, identical op order to ADD -> SOFTPLUS -> MUL ; SIGMOID ----
++    const float t     = a.alpha[h] + a.dt_bias[h];
++    const float sp    = (t > 20.0f) ? t : log1pf(expf(t));
++    const float g     = sp * a.ssm_a[h];
++    const float g_val = expf(g);
++    const float braw  = a.beta_raw[h * a.beta_stride];
++    const float beta  = 1.0f / (1.0f + expf(-braw));
++
++    const float * S_in = a.state_in + (int64_t) h * Q35_SV * Q35_SV + (int64_t) col * Q35_SV;
++    float *       S_out = a.state_out + (int64_t) h * Q35_SV * Q35_SV + (int64_t) col * Q35_SV;
++
++    float s[Q35_ROWS_PER_LANE];
++    float kr[Q35_ROWS_PER_LANE];
++    float qr[Q35_ROWS_PER_LANE];
++    const float * q_t = a.q + hk * a.sq1;
++    const float * k_t = a.k + hk * a.sq1;
++#pragma unroll
++    for (int r = 0; r < Q35_ROWS_PER_LANE; r++) {
++        const int i = r * Q35_LANES_PER_COL + lane_in_col;
++        s[r]  = S_in[i];
++        kr[r] = k_t[i];
++        qr[r] = q_t[i];
++    }
++
++    float kv = 0.0f;
++#pragma unroll
++    for (int r = 0; r < Q35_ROWS_PER_LANE; r++) {
++        kv += s[r] * kr[r];
++    }
++    kv = warp_reduce_sum<Q35_LANES_PER_COL>(kv);
++
++    const float delta = (a.v[h * a.sv1 + col] - g_val * kv) * beta;
++
++    float at = 0.0f;
++#pragma unroll
++    for (int r = 0; r < Q35_ROWS_PER_LANE; r++) {
++        s[r] = g_val * s[r] + kr[r] * delta;
++        at += s[r] * qr[r];
++    }
++    at = warp_reduce_sum<Q35_LANES_PER_COL>(at);
++
++    if (lane_in_col == 0) {
++        a.attn[h * Q35_SV + col] = at * (1.0f / sqrtf((float) Q35_SV));
++    }
++
++#pragma unroll
++    for (int r = 0; r < Q35_ROWS_PER_LANE; r++) {
++        const int i = r * Q35_LANES_PER_COL + lane_in_col;
++        S_out[i] = s[r];
++    }
++
++    // ---- epilogue: last CTA of this head does RMS_NORM -> MUL(w) -> * SILU(z) ----
++    __threadfence();
++    __syncthreads();
++    __shared__ unsigned int last;
++    const int tid = threadIdx.y * 32 + threadIdx.x;
++    if (tid == 0) {
++        last = atomicAdd(&counters[h], 1u) == Q35_CTAS_PER_HEAD - 1;
++    }
++    __syncthreads();
++    if (!last) {
++        return;
++    }
++    __threadfence();
++
++    // 128 threads == 128 outputs of the head
++    const float o = __ldcg(a.attn + h * Q35_SV + tid);
++    float sq = warp_reduce_sum(o * o);
++    __shared__ float red[Q35_NUM_WARPS];
++    if (threadIdx.x == 0) {
++        red[threadIdx.y] = sq;
++    }
++    __syncthreads();
++    float tot = 0.0f;
++#pragma unroll
++    for (int w = 0; w < Q35_NUM_WARPS; w++) {
++        tot += red[w];
++    }
++    const float sc = rsqrtf(tot / Q35_SV + a.eps);
++    const float zz = a.z[h * a.sz1 + tid];
++    const float gz = zz / (1.0f + expf(-zz));
++    a.out[h * Q35_SV + tid] = ((o * sc) * a.norm_w[tid]) * gz;
++
++    if (tid == 0) {
++        counters[h] = 0; // reset for the next launch
++    }
++}
++
++void ggml_cuda_q35_gdn_launch(const ggml_cuda_q35_gdn_args & args, int device, cudaStream_t stream) {
++    static unsigned int * counters[GGML_CUDA_MAX_DEVICES] = {};
++    if (counters[device] == nullptr) {
++        CUDA_CHECK(cudaMalloc(&counters[device], 1024 * sizeof(unsigned int)));
++        CUDA_CHECK(cudaMemset(counters[device], 0, 1024 * sizeof(unsigned int)));
++    }
++    GGML_ASSERT(args.H <= 1024);
++    dim3 grid(args.H, 1, Q35_CTAS_PER_HEAD);
++    dim3 block(32, Q35_NUM_WARPS, 1);
++    q35_gdn_kernel<<<grid, block, 0, stream>>>(args, counters[device]);
++}
++
++// ---------------------------------------------------------------------------
++// F_C: residual add + rms_norm + weight mul (+ q8_1 quantization), single CTA.
++// Each thread owns 8 consecutive elements; 4 threads form one 32-element q8_1 block.
++// ---------------------------------------------------------------------------
++template <int NT>
++static __global__ void __launch_bounds__(NT) add_rms_kernel(const ggml_cuda_add_rms_args p) {
++    const int tid = threadIdx.x;
++    const int i0  = tid * 8;
++    float v[8];
++    float sq = 0.0f;
++    const bool active = i0 < p.n;
++    if (active) {
++        const float4 a0 = *(const float4 *) (p.a + i0), a1 = *(const float4 *) (p.a + i0 + 4);
++        const float4 b0 = *(const float4 *) (p.b + i0), b1 = *(const float4 *) (p.b + i0 + 4);
++        v[0] = a0.x + b0.x; v[1] = a0.y + b0.y; v[2] = a0.z + b0.z; v[3] = a0.w + b0.w;
++        v[4] = a1.x + b1.x; v[5] = a1.y + b1.y; v[6] = a1.z + b1.z; v[7] = a1.w + b1.w;
++        *(float4 *) (p.sum_out + i0)     = make_float4(v[0], v[1], v[2], v[3]);
++        *(float4 *) (p.sum_out + i0 + 4) = make_float4(v[4], v[5], v[6], v[7]);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            sq += v[k] * v[k];
++        }
++    }
++    sq = warp_reduce_sum(sq);
++    __shared__ float red[NT / 32];
++    if ((tid & 31) == 0) {
++        red[tid >> 5] = sq;
++    }
++    __syncthreads();
++    float tot = 0.0f;
++#pragma unroll
++    for (int k = 0; k < NT / 32; ++k) {
++        tot += red[k];
++    }
++    const float sc = rsqrtf(tot / p.n + p.eps);
++    if (!active) {
++        return;
++    }
++    const float4 w0 = *(const float4 *) (p.w + i0), w1 = *(const float4 *) (p.w + i0 + 4);
++    const float wv[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
++    float y[8];
++    float amax = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        y[k] = (v[k] * sc) * wv[k];
++        amax = fmaxf(amax, fabsf(y[k]));
++    }
++    *(float4 *) (p.norm_out + i0)     = make_float4(y[0], y[1], y[2], y[3]);
++    *(float4 *) (p.norm_out + i0 + 4) = make_float4(y[4], y[5], y[6], y[7]);
++    if (p.q8_out == nullptr) {
++        return;
++    }
++    // 4 lanes per q8_1 block (lanes are aligned groups of 4 within the warp)
++    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, 32));
++    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2, 32));
++    const float d = amax / 127.0f;
++    int   qsum = 0;
++    char4 q0, q1;
++    int8_t q[8];
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        q[k] = amax == 0.0f ? 0 : (int8_t) roundf(y[k] / d);
++        qsum += q[k];
++    }
++    q0 = make_char4(q[0], q[1], q[2], q[3]);
++    q1 = make_char4(q[4], q[5], q[6], q[7]);
++    qsum += __shfl_xor_sync(0xffffffff, qsum, 1, 32);
++    qsum += __shfl_xor_sync(0xffffffff, qsum, 2, 32);
++    block_q8_1 * yb = (block_q8_1 *) p.q8_out + (i0 / 32);
++    const int    off = i0 % 32;
++    *(char4 *) (yb->qs + off)     = q0;
++    *(char4 *) (yb->qs + off + 4) = q1;
++    if (off == 0) {
++        yb->ds = make_half2(d, d * qsum);
++    }
++}
++
++void ggml_cuda_add_rms_launch(const ggml_cuda_add_rms_args & p, cudaStream_t stream) {
++    GGML_ASSERT(p.n % 32 == 0 && p.n <= 8 * 1024);
++    add_rms_kernel<1024><<<1, 1024, 0, stream>>>(p);
++}
++
++ggml_cuda_preq_slot & ggml_cuda_preq_get(int device) {
++    static ggml_cuda_preq_slot slots[GGML_CUDA_MAX_DEVICES];
++    return slots[device];
++}
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cuh b/ggml/src/ggml-cuda/qwen35-fused.cuh
+new file mode 100644
+index 000000000..164546e85
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen35-fused.cuh
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include "common.cuh"
++
++// Fused single-token decode kernels for the Qwen3.5 gated-delta-net (linear attention) block.
++//
++// F_A (conv path): CONCAT(conv_state, x) -> CPY(new conv_state) -> SSM_CONV -> SILU
++//                  -> RMS_NORM+SCALE (q heads) -> RMS_NORM+SCALE (k heads)
++// F_B (recurrence): ADD(alpha, dt) -> SOFTPLUS -> MUL(A) ; SIGMOID(beta)
++//                  -> GATED_DELTA_NET (state written straight to the cache)
++//                  -> RMS_NORM -> MUL(w) ; SILU(z) -> MUL
++//
++// Both write exactly the tensors that later graph nodes consume, so the rest of the graph is untouched.
++
++struct ggml_cuda_q35_conv_args {
++    const float * conv_state;   // [3, C] contiguous (state[c*3 + t])
++    const float * x;            // [C] with stride x_stride (floats)
++    int64_t       x_stride;
++    const float * conv_w;       // [4, C] contiguous
++    float *       new_state;    // [3*C] contiguous
++    float *       silu_out;     // [C] contiguous
++    float *       q_out;        // [Dk * Hk] contiguous
++    float *       k_out;        // [Dk * Hk] contiguous
++    int           C;
++    int           Dk;
++    int           Hk;
++    float         eps_q, scale_q, bias_q;
++    float         eps_k, scale_k, bias_k;
++};
++
++struct ggml_cuda_q35_gdn_args {
++    const float * q;            // [S_v, Hk]
++    const float * k;            // [S_v, Hk]
++    const float * v;            // [S_v, H]  (row stride sv1)
++    int64_t       sq1;
++    int64_t       sv1;
++    const float * alpha;        // [H]
++    const float * dt_bias;      // [H]
++    const float * ssm_a;        // [H]
++    const float * beta_raw;     // [H] (stride beta_stride floats)
++    int64_t       beta_stride;
++    const float * state_in;     // [S_v, S_v, H] transposed layout (see gated_delta_net.cu)
++    float *       state_out;    // cache
++    float *       attn;         // [S_v * H] scratch (gdn dst)
++    const float * norm_w;       // [S_v]
++    const float * z;            // [S_v, H] (row stride sz1)
++    int64_t       sz1;
++    float *       out;          // [S_v * H]
++    int           H;
++    int           Hk;
++    float         eps;
++};
++
++void ggml_cuda_q35_conv_launch(const ggml_cuda_q35_conv_args & args, cudaStream_t stream);
++void ggml_cuda_q35_gdn_launch(const ggml_cuda_q35_gdn_args & args, int device, cudaStream_t stream);
++
++// F_C: ADD(a, b) -> RMS_NORM -> MUL(w), optionally also emitting q8_1 for the following mat-vec.
++struct ggml_cuda_add_rms_args {
++    const float * a;
++    const float * b;
++    const float * w;
++    float *       sum_out;   // a + b (residual stream)
++    float *       norm_out;  // rms_norm(a + b) * w
++    void *        q8_out;    // block_q8_1[n/32] or nullptr
++    int           n;
++    float         eps;
++};
++void ggml_cuda_add_rms_launch(const ggml_cuda_add_rms_args & args, cudaStream_t stream);
++
++// pre-quantized activation hand-off to mmvq (one entry per device, reset per graph compute)
++struct ggml_cuda_preq_slot {
++    const ggml_tensor * key = nullptr;
++    void *              buf = nullptr;
++    size_t              cap = 0; // bytes
++};
++ggml_cuda_preq_slot & ggml_cuda_preq_get(int device);
+-- 
+2.43.0
+

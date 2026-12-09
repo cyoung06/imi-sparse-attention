@@ -1,0 +1,117 @@
+From 51f45902ca76ce34d5cb7ac4d6b1b30a3cb53fdc Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 16:20:53 +0000
+Subject: [PATCH 23/36] tiered KV: cache miss stats (LLAMA_IMI_CACHE_STATS);
+ batched-bench LLAMA_BENCH_TEXT real-text prompts + teacher-forced decode
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu      | 13 +++++++++++
+ tools/batched-bench/batched-bench.cpp | 33 +++++++++++++++++++++++----
+ 2 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index 60e742dea..11e23a9f0 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -297,6 +297,19 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const float * q = (const float *) Q->data;
+     float * out = (float *) dst->data;
+     if (cached) {
++        // LLAMA_IMI_CACHE_STATS=1 (with GGML_CUDA_DISABLE_GRAPHS=1): print misses of the previous step for device 0
++        static const int cstats = sp_env("LLAMA_IMI_CACHE_STATS", 0);
++        if (cstats && ctx.device == 0 && !st->cache.empty()) {
++            static std::map<const void *, int> lid;
++            static int calls = 0;
++            const int L = lid.emplace(key, (int) lid.size()).first->second;
++            long long o[4];
++            imi_cache_stats(st->cache[0], o);
++            if (L == 0) calls++;
++            if (calls % 4 == 0) {
++                fprintf(stderr, "[cache] step %d layer %2d seq0: epoch %lld misses_last %lld total %lld fallbacks %lld\n", calls, L, o[0], o[1], o[2], o[3]);
++            }
++        }
+         if (mode == SPARSE_IMI) {
+             imi_step_batch_cached(st->ws_dev, st->cache_dev, st->cache_C, n_max, n_seq, q, (const half *) K->data, (const half *) V->data,
+                                   mk, mstride, n_kv, m_eff, W, U, scale, out, stream);
+diff --git a/tools/batched-bench/batched-bench.cpp b/tools/batched-bench/batched-bench.cpp
+index 6d8953081..73498f9ec 100644
+--- a/tools/batched-bench/batched-bench.cpp
++++ b/tools/batched-bench/batched-bench.cpp
+@@ -72,6 +72,29 @@ int llama_batched_bench(int argc, char ** argv) {
+         return std::rand() % n_vocab;
+     };
+ 
++    // LLAMA_BENCH_TEXT=<file>: real text instead of random tokens. Sequence j reads the tokenized file from offset
++    // j * stride (wrapping), prompt and decode alike (teacher forcing), so attention behaves like real generation.
++    std::vector<llama_token> text_toks;
++    if (const char * tf = getenv("LLAMA_BENCH_TEXT")) {
++        FILE * f = fopen(tf, "rb");
++        if (f) {
++            std::string content;
++            char buf[1 << 16];
++            size_t r;
++            while ((r = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, r);
++            fclose(f);
++            text_toks = common_tokenize(vocab, content, false, false);
++            LOG_INF("%s: LLAMA_BENCH_TEXT: %zu tokens from %s\n", __func__, text_toks.size(), tf);
++        }
++    }
++    const size_t text_stride = 104729; // prime offset between sequences
++    const auto get_tok = [&](int j, int pos) -> llama_token {
++        if (text_toks.empty()) {
++            return get_token_rand();
++        }
++        return text_toks[((size_t) j * text_stride + (size_t) pos) % text_toks.size()];
++    };
++
+     auto * mem = llama_get_memory(ctx);
+ 
+     const int32_t n_kv_max = llama_n_ctx(ctx);
+@@ -136,7 +159,7 @@ int llama_batched_bench(int argc, char ** argv) {
+ 
+                 for (int j = 0; j < (is_pp_shared ? 1 : pl); ++j) {
+                     for (int i = 0; i < pp; ++i) {
+-                        batch.add(get_token_rand(), i, j, i == pp - 1);
++                        batch.add(get_tok(j, i), i, j, i == pp - 1);
+                     }
+                 }
+ 
+@@ -163,7 +186,7 @@ int llama_batched_bench(int argc, char ** argv) {
+                     if (!params.kv_unified) {
+                         // run one dummy token to apply the memory copy
+                         batch.clear();
+-                        batch.add(get_token_rand(), pp + 0, 0, true);
++                        batch.add(get_tok(0, pp), pp + 0, 0, true);
+                         if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
+                             LOG_ERR("%s: llama_decode() failed\n", __func__);
+                             llama_free(ctx);
+@@ -182,7 +205,7 @@ int llama_batched_bench(int argc, char ** argv) {
+                     const auto t_w0 = ggml_time_us();
+                     batch.clear();
+                     for (int j = 0; j < pl; ++j) {
+-                        batch.add(get_token_rand(), pp, j, true);
++                        batch.add(get_tok(j, pp), pp, j, true);
+                     }
+                     if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
+                         LOG_ERR("%s: llama_decode() failed\n", __func__);
+@@ -200,7 +223,7 @@ int llama_batched_bench(int argc, char ** argv) {
+                         for (int i = 0; i < tg; ++i) {
+                             batch.clear();
+ 
+-                            batch.add(get_token_rand(), pp + i, j, true);
++                            batch.add(get_tok(j, pp + i), pp + i, j, true);
+ 
+                             if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
+                                 LOG_ERR("%s: llama_decode() failed\n", __func__);
+@@ -217,7 +240,7 @@ int llama_batched_bench(int argc, char ** argv) {
+                         batch.clear();
+ 
+                         for (int j = 0; j < pl; ++j) {
+-                            batch.add(get_token_rand(), pp + tg_off + i, j, true);
++                            batch.add(get_tok(j, pp + tg_off + i), pp + tg_off + i, j, true);
+                         }
+ 
+                         if (!decode_helper(ctx, batch, ctx_params.n_batch, true)) {
+-- 
+2.43.0
+

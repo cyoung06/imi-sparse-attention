@@ -1,0 +1,878 @@
+From 99ca2e91101b6e34f553934c87343afce678d08b Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Fri, 20 Nov 2026 21:23:00 +0000
+Subject: [PATCH 29/36] two-host pipeline parallelism: GGUF stage split,
+ stage-0 residual output (LLAMA_PP_STAGE), llama-pp bench (overlapped prefill,
+ shared-prefix cache, micro-batches), llama-server remote stage 0
+ (LLAMA_PP_REMOTE incl. listen mode) with mirrored memory ops and state
+ checkpoints; batched splits for unpooled causal embeddings
+
+---
+ src/CMakeLists.txt            |   1 +
+ src/llama-context.cpp         |  68 +++++-
+ src/llama-pp-remote.cpp       | 162 +++++++++++++
+ src/llama-pp-remote.h         |  51 +++++
+ src/models/qwen35.cpp         |  11 +
+ tools/CMakeLists.txt          |   1 +
+ tools/pp-bench/CMakeLists.txt |   4 +
+ tools/pp-bench/pp-bench.cpp   | 414 ++++++++++++++++++++++++++++++++++
+ 8 files changed, 707 insertions(+), 5 deletions(-)
+ create mode 100644 src/llama-pp-remote.cpp
+ create mode 100644 src/llama-pp-remote.h
+ create mode 100644 tools/pp-bench/CMakeLists.txt
+ create mode 100644 tools/pp-bench/pp-bench.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c48741..13843d3ea 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(LLAMA_CORE_SOURCES
+     llama-batch.cpp
+     llama-chat.cpp
+     llama-context.cpp
++    llama-pp-remote.cpp
+     llama-cparams.cpp
+     llama-grammar.cpp
+     llama-graph.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 969989ab5..bb8505ace 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-context.h"
++#include "llama-pp-remote.h"
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -2173,8 +2174,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     // when computing embeddings, all tokens are output
+     const bool output_all   = cparams.embeddings;
+-    // non-causal attention needs the whole sequence in one ubatch
+-    const bool embd_all     = output_all || !cparams.causal_attn;
++    // non-causal attention and pooled embeddings need the whole sequence in one ubatch; per-token (unpooled)
++    // embeddings with causal attention can use the normal batched split (pipeline stage 0 relies on this)
++    const bool embd_all     = (output_all && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) || !cparams.causal_attn;
+     const bool has_samplers = !sampling.samplers.empty();
+ 
+     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+@@ -2344,7 +2346,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     do {
+-        const auto & ubatch = mctx->get_ubatch();
++        const auto & ubatch_in = mctx->get_ubatch();
++
++        // cross-host pipeline: the first layers run remotely; their residual stream replaces the token embeddings
++        llama_ubatch ubatch_pp;
++        static thread_local std::vector<float> pp_embd;
++        const llama_ubatch * ubatch_ptr = &ubatch_in;
++        if (auto * pr = llama_pp_remote::get(); pr && ubatch_in.token && !ubatch_in.is_mixed() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
++            pr->attach(this, memory.get());
++            if (pr->is_ctx(this)) {
++                pr->embd(ubatch_in, (int32_t) model.hparams.n_embd, pp_embd);
++                ubatch_pp = ubatch_in;
++                ubatch_pp.token = nullptr;
++                ubatch_pp.embd  = pp_embd.data();
++                ubatch_ptr = &ubatch_pp;
++            }
++        }
++        const auto & ubatch = *ubatch_ptr;
+ 
+         // count the outputs in this ubatch
+         {
+@@ -4881,6 +4899,9 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
+     }
+ 
+     mem->clear(data);
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++        pr->clear(data);
++    }
+ }
+ 
+ bool llama_memory_seq_rm(
+@@ -4892,7 +4913,15 @@ bool llama_memory_seq_rm(
+         return true;
+     }
+ 
+-    return mem->seq_rm(seq_id, p0, p1);
++    const bool ok = mem->seq_rm(seq_id, p0, p1);
++    if (ok) {
++        if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++            if (!pr->seq_rm(seq_id, p0, p1)) {
++                LLAMA_LOG_ERROR("%s: pipeline stage 0 failed seq_rm(%d, %d, %d)\n", __func__, seq_id, p0, p1);
++            }
++        }
++    }
++    return ok;
+ }
+ 
+ void llama_memory_seq_cp(
+@@ -4906,6 +4935,9 @@ void llama_memory_seq_cp(
+     }
+ 
+     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++        pr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++    }
+ }
+ 
+ void llama_memory_seq_keep(
+@@ -4916,6 +4948,9 @@ void llama_memory_seq_keep(
+     }
+ 
+     mem->seq_keep(seq_id);
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++        pr->seq_keep(seq_id);
++    }
+ }
+ 
+ void llama_memory_seq_add(
+@@ -4929,6 +4964,9 @@ void llama_memory_seq_add(
+     }
+ 
+     mem->seq_add(seq_id, p0, p1, delta);
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++        pr->seq_add(seq_id, p0, p1, delta);
++    }
+ }
+ 
+ void llama_memory_seq_div(
+@@ -4942,6 +4980,9 @@ void llama_memory_seq_div(
+     }
+ 
+     mem->seq_div(seq_id, p0, p1, d);
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_mem(mem)) {
++        pr->seq_div(seq_id, p0, p1, d);
++    }
+ }
+ 
+ llama_pos llama_memory_seq_pos_min(
+@@ -5028,17 +5069,34 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
+ }
+ 
+ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+-    return ctx->state_seq_get_size(seq_id, flags);
++    const size_t extra = (llama_pp_remote::get() && llama_pp_remote::get()->is_ctx(ctx)) ? sizeof(uint64_t) : 0;
++    return extra + ctx->state_seq_get_size(seq_id, flags);
+ }
+ 
+ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     ctx->synchronize();
+ 
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_ctx(ctx)) {
++        // stage 0 keeps its own copy; its id travels at the end of the blob
++        GGML_ASSERT(size >= sizeof(uint64_t));
++        const size_t n = ctx->state_seq_get_data(seq_id, dst, size - sizeof(uint64_t), flags);
++        const uint64_t id = pr->state_save(seq_id, flags);
++        memcpy(dst + n, &id, sizeof(id));
++        return n + sizeof(id);
++    }
+     return ctx->state_seq_get_data(seq_id, dst, size, flags);
+ }
+ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     ctx->synchronize();
+ 
++    if (auto * pr = llama_pp_remote::get(); pr && pr->is_ctx(ctx)) {
++        GGML_ASSERT(size >= sizeof(uint64_t));
++        uint64_t id;
++        memcpy(&id, src + size - sizeof(uint64_t), sizeof(id));
++        pr->state_load(id, seq_id, flags);
++        const size_t n = ctx->state_seq_set_data(seq_id, src, size - sizeof(uint64_t), flags);
++        return n ? n + sizeof(id) : 0;
++    }
+     return ctx->state_seq_set_data(seq_id, src, size, flags);
+ }
+ 
+diff --git a/src/llama-pp-remote.cpp b/src/llama-pp-remote.cpp
+new file mode 100644
+index 000000000..de1e80c74
+--- /dev/null
++++ b/src/llama-pp-remote.cpp
+@@ -0,0 +1,162 @@
++#include "llama-pp-remote.h"
++#include "llama-batch.h"
++#include "llama-impl.h"
++#include "ggml.h"
++
++#include <arpa/inet.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++
++llama_pp_remote * llama_pp_remote::get() {
++    static llama_pp_remote * inst = []() -> llama_pp_remote * {
++        const char * e = getenv("LLAMA_PP_REMOTE");
++        if (!e || !*e) {
++            return nullptr;
++        }
++        std::string s(e);
++        if (s.rfind("listen:", 0) == 0) {
++            // reverse direction: the stage-0 service dials us (useful when the stage-0 host firewalls inbound)
++            const int lport = atoi(s.c_str() + 7);
++            int ls = socket(AF_INET, SOCK_STREAM, 0);
++            int one = 1;
++            setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++            sockaddr_in la = {};
++            la.sin_family = AF_INET; la.sin_port = htons(lport); la.sin_addr.s_addr = INADDR_ANY;
++            if (bind(ls, (sockaddr *) &la, sizeof(la)) || listen(ls, 1)) {
++                throw std::runtime_error("LLAMA_PP_REMOTE: cannot listen on port " + std::to_string(lport));
++            }
++            LLAMA_LOG_INFO("%s: waiting for pipeline stage 0 to connect on port %d\n", __func__, lport);
++            int fd = accept(ls, nullptr, nullptr);
++            close(ls);
++            int buf = 64 << 20;
++            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
++            const bool f32 = getenv("LLAMA_PP_F32") && atoi(getenv("LLAMA_PP_F32")) != 0;
++            LLAMA_LOG_INFO("%s: pipeline stage 0 connected (hidden states as %s)\n", __func__, f32 ? "f32" : "f16");
++            return new llama_pp_remote(fd, f32);
++        }
++        const size_t c = s.rfind(':');
++        const std::string host = c == std::string::npos ? s : s.substr(0, c);
++        const int port = c == std::string::npos ? 5301 : atoi(s.c_str() + c + 1);
++        int fd = socket(AF_INET, SOCK_STREAM, 0);
++        int one = 1, buf = 64 << 20;
++        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
++        sockaddr_in sa = {};
++        sa.sin_family = AF_INET;
++        sa.sin_port   = htons(port);
++        if (inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1) {
++            throw std::runtime_error("LLAMA_PP_REMOTE: bad address " + host);
++        }
++        for (int tries = 0; connect(fd, (sockaddr *) &sa, sizeof(sa)) != 0; ++tries) {
++            if (tries > 600) {
++                throw std::runtime_error("LLAMA_PP_REMOTE: cannot connect to " + s);
++            }
++            usleep(500000);
++        }
++        const bool f32 = getenv("LLAMA_PP_F32") && atoi(getenv("LLAMA_PP_F32")) != 0;
++        LLAMA_LOG_INFO("%s: pipeline stage 0 at %s:%d (hidden states as %s)\n", __func__, host.c_str(), port, f32 ? "f32" : "f16");
++        return new llama_pp_remote(fd, f32);
++    }();
++    return inst;
++}
++
++void llama_pp_remote::xsend(const void * p, size_t n) {
++    const char * c = (const char *) p;
++    while (n) {
++        ssize_t k = send(fd_, c, n, 0);
++        if (k <= 0) throw std::runtime_error("llama_pp_remote: send failed");
++        c += k; n -= k;
++    }
++}
++
++void llama_pp_remote::xrecv(void * p, size_t n) {
++    char * c = (char *) p;
++    while (n) {
++        ssize_t k = recv(fd_, c, n, MSG_WAITALL);
++        if (k <= 0) throw std::runtime_error("llama_pp_remote: recv failed");
++        c += k; n -= k;
++    }
++}
++
++int32_t llama_pp_remote::call(const int32_t hdr[6], const void * payload, size_t n) {
++    xsend(hdr, 6 * sizeof(int32_t));
++    if (n) xsend(payload, n);
++    int32_t r; xrecv(&r, sizeof(r));
++    return r;
++}
++
++void llama_pp_remote::embd(const llama_ubatch & ub, int32_t n_embd, std::vector<float> & out) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t n = (int32_t) ub.n_tokens;
++    int32_t n_sid = 0;
++    for (int32_t i = 0; i < n; ++i) n_sid += ub.n_seq_id[i];
++    // payload: tokens[n], pos0[n] (text position, section 0), n_seq_id[n], seq_ids[n_sid]
++    buf_.resize((size_t) (3 * n + n_sid) * sizeof(int32_t));
++    int32_t * w = (int32_t *) buf_.data();
++    for (int32_t i = 0; i < n; ++i) w[i] = ub.token[i];
++    for (int32_t i = 0; i < n; ++i) w[n + i] = ub.pos[i];
++    for (int32_t i = 0; i < n; ++i) w[2 * n + i] = ub.n_seq_id[i];
++    int32_t k = 3 * n;
++    for (int32_t i = 0; i < n; ++i) for (int32_t s = 0; s < ub.n_seq_id[i]; ++s) w[k++] = ub.seq_id[i][s];
++    const int32_t hdr[6] = { OP_EMBD, n, n_sid, n_embd, f32_ ? 1 : 0, 0 };
++    xsend(hdr, sizeof(hdr));
++    xsend(buf_.data(), buf_.size());
++    int32_t r; xrecv(&r, sizeof(r));
++    if (r != 0) throw std::runtime_error("llama_pp_remote: stage 0 decode failed");
++    out.resize((size_t) n * n_embd);
++    if (f32_) {
++        xrecv(out.data(), out.size() * sizeof(float));
++    } else {
++        h16_.resize(out.size());
++        xrecv(h16_.data(), h16_.size() * sizeof(uint16_t));
++        for (size_t i = 0; i < out.size(); ++i) out[i] = ggml_fp16_to_fp32(h16_[i]);
++    }
++}
++
++void llama_pp_remote::clear(bool data) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_CLEAR, data ? 1 : 0, 0, 0, 0, 0 }; call(h);
++}
++bool llama_pp_remote::seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_SEQ_RM, seq, p0, p1, 0, 0 }; return call(h) != 0;
++}
++void llama_pp_remote::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_SEQ_CP, src, dst, p0, p1, 0 }; call(h);
++}
++void llama_pp_remote::seq_keep(llama_seq_id seq) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_SEQ_KEEP, seq, 0, 0, 0, 0 }; call(h);
++}
++void llama_pp_remote::seq_add(llama_seq_id seq, llama_pos p0, llama_pos p1, llama_pos delta) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_SEQ_ADD, seq, p0, p1, delta, 0 }; call(h);
++}
++void llama_pp_remote::seq_div(llama_seq_id seq, llama_pos p0, llama_pos p1, int d) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_SEQ_DIV, seq, p0, p1, d, 0 }; call(h);
++}
++uint64_t llama_pp_remote::state_save(llama_seq_id seq, uint32_t flags) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_STATE_SAVE, seq, (int32_t) flags, 0, 0, 0 };
++    xsend(h, sizeof(h));
++    uint64_t id; xrecv(&id, sizeof(id));
++    return id;
++}
++void llama_pp_remote::state_load(uint64_t id, llama_seq_id seq, uint32_t flags) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    const int32_t h[6] = { OP_STATE_LOAD, (int32_t) (id & 0xffffffffu), (int32_t) (id >> 32), seq, (int32_t) flags, 0 };
++    if (call(h) != 0) throw std::runtime_error("llama_pp_remote: stage 0 state restore failed");
++}
+diff --git a/src/llama-pp-remote.h b/src/llama-pp-remote.h
+new file mode 100644
+index 000000000..ef2854217
+--- /dev/null
++++ b/src/llama-pp-remote.h
+@@ -0,0 +1,51 @@
++#pragma once
++// Cross-host pipeline parallelism: this process runs the LAST layers of a model; the first layers run in a remote
++// "stage 0" service (tools/pp-bench, LLAMA_PP_ROLE=2). Enabled with LLAMA_PP_REMOTE=host:port.
++//  - decode: each token ubatch is sent to the remote, which returns the residual stream rows; they replace the
++//    token-embedding lookup here (ubatch.embd), so sampling, grammars, chat templates etc. stay local
++//  - memory: every llama_memory_* operation and every state save/restore of the attached context is mirrored, so
++//    both halves keep identical per-sequence state (prompt caching, recurrent checkpoints)
++#include "llama.h"
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++struct llama_ubatch;
++struct llama_memory_i;
++
++struct llama_pp_remote {
++    static llama_pp_remote * get(); // nullptr unless LLAMA_PP_REMOTE is set
++
++    void attach(llama_context * ctx, llama_memory_i * mem) { if (!ctx_) { ctx_ = ctx; mem_ = mem; } }
++    bool is_ctx(const llama_context * ctx) const { return ctx_ && ctx == ctx_; }
++    bool is_mem(const void * mem) const { return mem_ && mem == (const void *) mem_; }
++
++    // residual rows [n_embd, n_tokens] for a token ubatch
++    void embd(const llama_ubatch & ub, int32_t n_embd, std::vector<float> & out);
++
++    void     clear(bool data);
++    bool     seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1);
++    void     seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1);
++    void     seq_keep(llama_seq_id seq);
++    void     seq_add(llama_seq_id seq, llama_pos p0, llama_pos p1, llama_pos delta);
++    void     seq_div(llama_seq_id seq, llama_pos p0, llama_pos p1, int d);
++    uint64_t state_save(llama_seq_id seq, uint32_t flags);
++    void     state_load(uint64_t id, llama_seq_id seq, uint32_t flags);
++
++    enum op : int32_t { OP_EMBD = 1, OP_CLEAR, OP_SEQ_RM, OP_SEQ_CP, OP_SEQ_KEEP, OP_SEQ_ADD, OP_SEQ_DIV,
++                        OP_STATE_SAVE, OP_STATE_LOAD, OP_QUIT };
++
++private:
++    llama_pp_remote(int fd, bool f32) : fd_(fd), f32_(f32) {}
++    int32_t call(const int32_t hdr[6], const void * payload = nullptr, size_t n = 0);
++    void    xsend(const void * p, size_t n);
++    void    xrecv(void * p, size_t n);
++
++    int fd_ = -1;
++    bool f32_ = false;
++    llama_context  * ctx_ = nullptr;
++    llama_memory_i * mem_ = nullptr;
++    std::mutex mtx_;
++    std::vector<uint8_t> buf_;
++    std::vector<uint16_t> h16_;
++};
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 5b05fc63f..05031c096 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -211,6 +211,17 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+     }
+     cur = inpL;
+ 
++    // pipeline-parallel first stage (LLAMA_PP_STAGE=0): emit the raw residual stream of every output row as the
++    // embeddings output and skip the final norm and LM head; the next stage consumes it as input embeddings
++    static const int pp_stage = getenv("LLAMA_PP_STAGE") ? atoi(getenv("LLAMA_PP_STAGE")) : -1;
++    if (pp_stage == 0) {
++        cb(cur, "result_embd_pp", -1);
++        res->t_embd   = cur;
++        res->t_logits = nullptr;
++        ggml_build_forward_expand(gf, cur);
++        return;
++    }
++
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+     cb(cur, "h_nextn", -1);
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df25..6389ab0cd 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -15,6 +15,7 @@ llama_add_compile_flags()
+ if (EMSCRIPTEN)
+ else()
+     add_subdirectory(batched-bench)
++    add_subdirectory(pp-bench)
+     add_subdirectory(gguf-split)
+     add_subdirectory(imatrix)
+     add_subdirectory(llama-bench)
+diff --git a/tools/pp-bench/CMakeLists.txt b/tools/pp-bench/CMakeLists.txt
+new file mode 100644
+index 000000000..a2b8e2d2e
+--- /dev/null
++++ b/tools/pp-bench/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(TARGET llama-pp)
++add_executable(${TARGET} pp-bench.cpp)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ggml ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/tools/pp-bench/pp-bench.cpp b/tools/pp-bench/pp-bench.cpp
+new file mode 100644
+index 000000000..7e0ba794f
+--- /dev/null
++++ b/tools/pp-bench/pp-bench.cpp
+@@ -0,0 +1,414 @@
++// Two-stage pipeline-parallel decode benchmark across hosts.
++//   LLAMA_PP_ROLE=1 : stage 1 server (last layers + LM head). Listens on LLAMA_PP_PORT, consumes hidden states.
++//   LLAMA_PP_ROLE=0 : stage 0 client (embeddings + first layers). Needs LLAMA_PP_STAGE=0 (graph emits residuals).
++//   LLAMA_PP_ROLE=-1: local reference with the full model (same benchmark loop, no network).
++// Benchmark: np sequences x npp prompt tokens, then ntg greedy decode steps; LLAMA_PP_GROUPS micro-batches in flight.
++// Hidden states go as f16 by default (LLAMA_PP_F32=1 for f32). LLAMA_BENCH_TEXT=<file> uses real text prompts.
++#include "arg.h"
++#include "common.h"
++#include "log.h"
++#include "llama.h"
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <vector>
++#include <map>
++
++static int env_i(const char * n, int d) { const char * e = getenv(n); return e ? atoi(e) : d; }
++
++static void xsend(int fd, const void * p, size_t n) {
++    const char * c = (const char *) p;
++    while (n) { ssize_t k = send(fd, c, n, 0); if (k <= 0) { perror("send"); exit(1); } c += k; n -= k; }
++}
++static void xrecv(int fd, void * p, size_t n) {
++    char * c = (char *) p;
++    while (n) { ssize_t k = recv(fd, c, n, MSG_WAITALL); if (k <= 0) { perror("recv"); exit(1); } c += k; n -= k; }
++}
++static void tune(int fd) {
++    int one = 1, buf = 64 << 20;
++    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
++}
++
++struct msg_hdr { int32_t n_tok; int32_t n_embd; int32_t f32; int32_t pad; };
++
++static inline uint16_t f2h(float f) { return ggml_fp32_to_fp16(f); }
++
++// argmax over logits rows, parallel
++static void argmax_rows(llama_context * ctx, const std::vector<int32_t> & idx, int n_vocab, std::vector<int32_t> & out) {
++    out.assign(idx.size(), 0);
++    const int nt = std::min<int>((int) idx.size(), 16);
++    std::vector<std::thread> th;
++    for (int t = 0; t < nt; ++t) {
++        th.emplace_back([&, t]() {
++            for (size_t r = t; r < idx.size(); r += nt) {
++                const float * l = llama_get_logits_ith(ctx, idx[r]);
++                out[r] = (int32_t) (std::max_element(l, l + n_vocab) - l);
++            }
++        });
++    }
++    for (auto & x : th) x.join();
++}
++
++int main(int argc, char ** argv) {
++    common_params params;
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_BENCH)) {
++        return 1;
++    }
++    common_init();
++    const int role   = env_i("LLAMA_PP_ROLE", -1);
++    const int port   = env_i("LLAMA_PP_PORT", 5300);
++    const int groups = std::max(1, env_i("LLAMA_PP_GROUPS", 2));
++    const bool f32   = env_i("LLAMA_PP_F32", 0) != 0;
++    const char * addr = getenv("LLAMA_PP_ADDR") ? getenv("LLAMA_PP_ADDR") : "169.254.100.2";
++
++    llama_backend_init();
++    llama_numa_init(params.numa);
++
++    llama_model_params mparams = common_model_params_to_llama(params);
++    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
++    if (!model) { LOG_ERR("failed to load model\n"); return 1; }
++    llama_context_params cparams = common_context_params_to_llama(params);
++    if (role == 0 || role == 2) {
++        cparams.embeddings   = true;
++        cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
++    }
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) { LOG_ERR("failed to create context\n"); return 1; }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    const int n_embd  = llama_model_n_embd(model);
++    auto * mem = llama_get_memory(ctx);
++
++    // ---------------- stage 0 service for llama-server (role 2) ----------------
++    // Serves llama_pp_remote (src/llama-pp-remote.cpp): residual rows for token ubatches + mirrored memory/state ops.
++    if (role == 2) {
++        enum { OP_EMBD = 1, OP_CLEAR, OP_SEQ_RM, OP_SEQ_CP, OP_SEQ_KEEP, OP_SEQ_ADD, OP_SEQ_DIV, OP_STATE_SAVE, OP_STATE_LOAD, OP_QUIT };
++        int ls = socket(AF_INET, SOCK_STREAM, 0);
++        int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        sockaddr_in sa = {}; sa.sin_family = AF_INET; sa.sin_port = htons(port); sa.sin_addr.s_addr = INADDR_ANY;
++        if (bind(ls, (sockaddr *) &sa, sizeof(sa)) || listen(ls, 1)) { perror("bind/listen"); return 1; }
++        std::map<uint64_t, std::vector<uint8_t>> ckpt;
++        uint64_t next_id = 1;
++        const size_t max_ckpt = (size_t) env_i("LLAMA_PP_MAX_CKPT", 1024);
++        common_batch batch(ctx);
++        std::vector<int32_t> in; std::vector<uint16_t> h16; std::vector<float> f32o;
++        const char * dial = getenv("LLAMA_PP_CONNECT"); // host:port of a llama-server started with LLAMA_PP_REMOTE=listen:PORT
++        for (;;) {
++            int fd = -1;
++            if (dial) {
++                std::string d(dial); const size_t c = d.rfind(':');
++                sockaddr_in da = {}; da.sin_family = AF_INET; da.sin_port = htons(atoi(d.c_str() + c + 1));
++                inet_pton(AF_INET, d.substr(0, c).c_str(), &da.sin_addr);
++                LOG_INF("stage0 service: dialing %s\n", dial);
++                for (;;) {
++                    fd = socket(AF_INET, SOCK_STREAM, 0); tune(fd);
++                    if (connect(fd, (sockaddr *) &da, sizeof(da)) == 0) break;
++                    close(fd); usleep(500000);
++                }
++            } else {
++                LOG_INF("stage0 service: listening on port %d\n", port);
++                fd = accept(ls, nullptr, nullptr); tune(fd);
++            }
++            LOG_INF("stage0 service: client connected\n");
++            llama_memory_clear(mem, true);
++            ckpt.clear();
++            bool alive = true;
++            while (alive) {
++                int32_t h[6];
++                {
++                    char * c = (char *) h; size_t n = sizeof(h);
++                    while (n) { ssize_t k = recv(fd, c, n, MSG_WAITALL); if (k <= 0) { alive = false; break; } c += k; n -= k; }
++                    if (!alive) break;
++                }
++                int32_t r = 0;
++                switch (h[0]) {
++                    case OP_EMBD: {
++                        const int n = h[1], n_sid = h[2]; GGML_ASSERT(h[3] == n_embd);
++                        const bool want_f32 = h[4] != 0;
++                        in.resize(3 * n + n_sid); xrecv(fd, in.data(), in.size() * 4);
++                        batch.clear();
++                        int k = 3 * n;
++                        for (int i = 0; i < n; ++i) {
++                            std::vector<llama_seq_id> sids(in.begin() + k, in.begin() + k + in[2 * n + i]);
++                            k += in[2 * n + i];
++                            batch.add(in[i], in[n + i], sids, true);
++                        }
++                        r = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) ? 1 : 0;
++                        xsend(fd, &r, 4);
++                        if (r == 0) {
++                            if (want_f32) {
++                                f32o.resize((size_t) n * n_embd);
++                                for (int i = 0; i < n; ++i) memcpy(f32o.data() + (size_t) i * n_embd, llama_get_embeddings_ith(ctx, i), n_embd * 4);
++                                xsend(fd, f32o.data(), f32o.size() * 4);
++                            } else {
++                                h16.resize((size_t) n * n_embd);
++                                for (int i = 0; i < n; ++i) {
++                                    const float * e = llama_get_embeddings_ith(ctx, i);
++                                    for (int j = 0; j < n_embd; ++j) h16[(size_t) i * n_embd + j] = f2h(e[j]);
++                                }
++                                xsend(fd, h16.data(), h16.size() * 2);
++                            }
++                        }
++                        continue;
++                    }
++                    case OP_CLEAR:    llama_memory_clear(mem, h[1] != 0); break;
++                    case OP_SEQ_RM:   r = llama_memory_seq_rm(mem, h[1], h[2], h[3]) ? 1 : 0; break;
++                    case OP_SEQ_CP:   llama_memory_seq_cp(mem, h[1], h[2], h[3], h[4]); break;
++                    case OP_SEQ_KEEP: llama_memory_seq_keep(mem, h[1]); break;
++                    case OP_SEQ_ADD:  llama_memory_seq_add(mem, h[1], h[2], h[3], h[4]); break;
++                    case OP_SEQ_DIV:  llama_memory_seq_div(mem, h[1], h[2], h[3], h[4]); break;
++                    case OP_STATE_SAVE: {
++                        const size_t sz = llama_state_seq_get_size_ext(ctx, h[1], (llama_state_seq_flags) h[2]);
++                        std::vector<uint8_t> blob(sz);
++                        blob.resize(llama_state_seq_get_data_ext(ctx, blob.data(), sz, h[1], (llama_state_seq_flags) h[2]));
++                        const uint64_t id = next_id++;
++                        ckpt[id] = std::move(blob);
++                        while (ckpt.size() > max_ckpt) ckpt.erase(ckpt.begin());
++                        xsend(fd, &id, sizeof(id));
++                        continue;
++                    }
++                    case OP_STATE_LOAD: {
++                        const uint64_t id = (uint64_t) (uint32_t) h[1] | ((uint64_t) (uint32_t) h[2] << 32);
++                        auto it = ckpt.find(id);
++                        r = (it != ckpt.end() &&
++                             llama_state_seq_set_data_ext(ctx, it->second.data(), it->second.size(), h[3], (llama_state_seq_flags) h[4]) > 0) ? 0 : 1;
++                        if (r) LOG_ERR("stage0 service: checkpoint %llu missing or failed\n", (unsigned long long) id);
++                        break;
++                    }
++                    case OP_QUIT: alive = false; break;
++                    default: LOG_ERR("stage0 service: bad op %d\n", h[0]); alive = false; break;
++                }
++                if (alive) xsend(fd, &r, 4);
++            }
++            close(fd);
++            LOG_INF("stage0 service: client disconnected\n");
++        }
++    }
++
++    // ---------------- stage 1: server ----------------
++    if (role == 1) {
++        int ls = socket(AF_INET, SOCK_STREAM, 0);
++        int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        sockaddr_in sa = {}; sa.sin_family = AF_INET; sa.sin_port = htons(port); sa.sin_addr.s_addr = INADDR_ANY;
++        if (bind(ls, (sockaddr *) &sa, sizeof(sa)) || listen(ls, 1)) { perror("bind/listen"); return 1; }
++        LOG_INF("stage1: listening on port %d\n", port);
++        int fd = accept(ls, nullptr, nullptr); tune(fd);
++        LOG_INF("stage1: connected\n");
++        common_batch batch(ctx);
++        std::vector<int32_t> pos, seq; std::vector<uint8_t> outf; std::vector<uint16_t> h16; std::vector<float> emb;
++        std::vector<int32_t> oidx, toks;
++        for (;;) {
++            msg_hdr h; xrecv(fd, &h, sizeof(h));
++            if (h.n_tok == -2) break;
++            if (h.n_tok == -1) { llama_memory_clear(mem, true); int32_t ack = 0; xsend(fd, &ack, 4); continue; }
++            if (h.n_tok == -3) {
++                // shared-prefix cache: copy sequence src -> [dst0, dst1) for positions [0, p1)
++                int32_t a[4]; xrecv(fd, a, sizeof(a));
++                for (int d = a[1]; d < a[2]; ++d) llama_memory_seq_cp(mem, a[0], d, 0, a[3]);
++                int32_t ack = 0; xsend(fd, &ack, 4); continue;
++            }
++            const int n = h.n_tok;
++            GGML_ASSERT(h.n_embd == n_embd);
++            pos.resize(n); seq.resize(n); outf.resize(n); emb.resize((size_t) n * n_embd);
++            xrecv(fd, pos.data(), n * 4); xrecv(fd, seq.data(), n * 4); xrecv(fd, outf.data(), n);
++            if (h.f32) {
++                xrecv(fd, emb.data(), emb.size() * 4);
++            } else {
++                h16.resize(emb.size()); xrecv(fd, h16.data(), h16.size() * 2);
++                for (size_t i = 0; i < emb.size(); ++i) emb[i] = ggml_fp16_to_fp32(h16[i]);
++            }
++            batch.clear(); oidx.clear();
++            for (int i = 0; i < n; ++i) {
++                llama_embd e = { emb.data() + (size_t) i * n_embd, 1, (size_t) n_embd };
++                const llama_pos p4[4] = { pos[i], 0, 0, 0 };
++                batch.add_embd(e, p4, seq[i], outf[i] != 0);
++                if (outf[i]) oidx.push_back(i);
++            }
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) { LOG_ERR("stage1 decode failed\n"); return 1; }
++            argmax_rows(ctx, oidx, n_vocab, toks);
++            int32_t no = (int32_t) toks.size();
++            xsend(fd, &no, 4); if (no) xsend(fd, toks.data(), no * 4);
++        }
++        close(fd); close(ls);
++        llama_free(ctx); llama_model_free(model); llama_backend_free();
++        return 0;
++    }
++
++    // ---------------- stage 0 / local ----------------
++    int fd = -1;
++    if (role == 0) {
++        fd = socket(AF_INET, SOCK_STREAM, 0); tune(fd);
++        sockaddr_in sa = {}; sa.sin_family = AF_INET; sa.sin_port = htons(port); inet_pton(AF_INET, addr, &sa.sin_addr);
++        for (int tries = 0; connect(fd, (sockaddr *) &sa, sizeof(sa)) != 0; ++tries) {
++            if (tries > 600) { perror("connect"); return 1; }
++            usleep(500000);
++        }
++        LOG_INF("stage0: connected to %s:%d\n", addr, port);
++    }
++
++    // prompt tokens
++    std::vector<llama_token> text;
++    if (const char * tf = getenv("LLAMA_BENCH_TEXT")) {
++        FILE * f = fopen(tf, "rb"); std::string c; char b[1 << 16]; size_t r;
++        while (f && (r = fread(b, 1, sizeof(b), f)) > 0) c.append(b, r);
++        if (f) fclose(f);
++        text = common_tokenize(vocab, c, false, false);
++    }
++    auto tok_at = [&](int j, int p) -> llama_token {
++        if (text.empty()) return (llama_token) ((j * 7919 + p * 104729) % n_vocab);
++        return text[((size_t) j * 104729 + p) % text.size()];
++    };
++
++    const int npp = params.n_pp.empty() ? 512 : params.n_pp[0];
++    const int ntg = params.n_tg.empty() ? 32  : params.n_tg[0];
++    const int np  = params.n_pl.empty() ? 1   : params.n_pl[0];
++    const int nb  = (int) params.n_batch;
++
++    common_batch batch(ctx);
++    std::vector<uint16_t> h16; std::vector<float> f32buf;
++    std::vector<int32_t> spos, sseq; std::vector<uint8_t> sout;
++    std::vector<uint8_t> want; // per batch row: stage 1 must produce logits (independent of stage 0 output flags)
++
++    // run one batch through stage 0 (+ ship to stage 1), or locally; returns tokens for output rows when synchronous
++    auto stage0_send = [&](common_batch & b) {
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) { LOG_ERR("stage0 decode failed\n"); exit(1); }
++        const int n = b.size();
++        msg_hdr h = { n, n_embd, f32 ? 1 : 0, 0 };
++        spos.resize(n); sseq.resize(n); sout.resize(n);
++        for (int i = 0; i < n; ++i) { spos[i] = b.tokens[i].pos[0]; sseq[i] = b.tokens[i].seq_id; sout[i] = want[i]; }
++        xsend(fd, &h, sizeof(h)); xsend(fd, spos.data(), n * 4); xsend(fd, sseq.data(), n * 4); xsend(fd, sout.data(), n);
++        if (f32) {
++            f32buf.resize((size_t) n * n_embd);
++            for (int i = 0; i < n; ++i) memcpy(f32buf.data() + (size_t) i * n_embd, llama_get_embeddings_ith(ctx, i), n_embd * 4);
++            xsend(fd, f32buf.data(), f32buf.size() * 4);
++        } else {
++            h16.resize((size_t) n * n_embd);
++            for (int i = 0; i < n; ++i) {
++                const float * e = llama_get_embeddings_ith(ctx, i);
++                for (int k = 0; k < n_embd; ++k) h16[(size_t) i * n_embd + k] = f2h(e[k]);
++            }
++            xsend(fd, h16.data(), h16.size() * 2);
++        }
++    };
++    auto stage0_recv = [&](std::vector<int32_t> & toks) {
++        int32_t no; xrecv(fd, &no, 4); toks.resize(no); if (no) xrecv(fd, toks.data(), no * 4);
++    };
++    auto local_run = [&](common_batch & b, std::vector<int32_t> & toks) {
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get())) { LOG_ERR("decode failed\n"); exit(1); }
++        std::vector<int32_t> idx;
++        for (int i = 0; i < b.size(); ++i) if (b.tokens[i].output) idx.push_back(i);
++        argmax_rows(ctx, idx, n_vocab, toks);
++    };
++
++    if (role == 0) { msg_hdr h = { -1, 0, 0, 0 }; xsend(fd, &h, sizeof(h)); int32_t ack; xrecv(fd, &ack, 4); }
++    llama_memory_clear(mem, true);
++
++    // ---- prefill: sequence by sequence, in n_batch chunks; stage 0 outputs every row (stage 1 needs all residuals).
++    // Overlapped: stage 0 streams chunks without waiting; one reply per chunk is collected afterwards.
++    // LLAMA_PP_SHARED=P: the first P prompt tokens are a shared prefix, prefilled once into seq 0 and copied to all
++    // other sequences (prompt caching); each sequence then prefills only its own suffix.
++    const int shared = std::min(env_i("LLAMA_PP_SHARED", 0), npp - 1);
++    std::vector<llama_token> next(np);
++    std::vector<int> pending_last; // per sent chunk: sequence whose last prompt token is in it, or -1
++    const int64_t t_pp0 = ggml_time_us();
++    auto prefill_range = [&](int j, int q0, int q1, int tok_seq) {
++        for (int p0 = q0; p0 < q1; p0 += nb) {
++            const int p1 = std::min(q1, p0 + nb);
++            batch.clear(); want.clear();
++            for (int p = p0; p < p1; ++p) {
++                const bool last = p == npp - 1;
++                batch.add(tok_at(tok_seq, p), p, j, role == 0 ? true : last);
++                want.push_back(last ? 1 : 0);
++            }
++            if (role == 0) {
++                stage0_send(batch);
++                pending_last.push_back(p1 == npp ? j : -1);
++            } else {
++                std::vector<int32_t> toks; local_run(batch, toks);
++                if (p1 == npp) next[j] = toks.back();
++            }
++        }
++    };
++    if (shared > 0) {
++        prefill_range(0, 0, shared, 0);
++        if (role == 0) {
++            // stage 1 must have processed the prefix before the copy: drain replies first
++            for (size_t c = 0; c < pending_last.size(); ++c) { std::vector<int32_t> t; stage0_recv(t); }
++            pending_last.clear();
++            msg_hdr h = { -3, 0, 0, 0 }; int32_t a[4] = { 0, 1, np, shared };
++            xsend(fd, &h, sizeof(h)); xsend(fd, a, sizeof(a)); int32_t ack; xrecv(fd, &ack, 4);
++        }
++        for (int d = 1; d < np; ++d) llama_memory_seq_cp(mem, 0, d, 0, shared);
++    }
++    for (int j = 0; j < np; ++j) {
++        prefill_range(j, shared, npp, j);
++    }
++    if (role == 0) {
++        for (size_t c = 0; c < pending_last.size(); ++c) {
++            std::vector<int32_t> toks; stage0_recv(toks);
++            if (pending_last[c] >= 0) next[pending_last[c]] = toks.empty() ? 0 : toks.back();
++        }
++    }
++    const double t_pp = (ggml_time_us() - t_pp0) / 1e6;
++
++    // ---- decode: G groups in flight
++    std::vector<std::vector<int>> grp(groups);
++    for (int j = 0; j < np; ++j) grp[j % groups].push_back(j);
++    std::vector<int> cur_pos(np, npp);
++    std::vector<llama_token> gen0; gen0.push_back(next[0]);
++    auto build_group = [&](int g) {
++        batch.clear(); want.clear();
++        for (int j : grp[g]) { batch.add(next[j], cur_pos[j], j, true); want.push_back(1); }
++    };
++    auto apply = [&](int g, const std::vector<int32_t> & toks) {
++        for (size_t r = 0; r < grp[g].size(); ++r) {
++            const int j = grp[g][r];
++            next[j] = toks[r]; cur_pos[j]++;
++            if (j == 0) gen0.push_back(toks[r]);
++        }
++    };
++    const int64_t t_tg0 = ggml_time_us();
++    if (role == 0) {
++        for (int g = 0; g < groups; ++g) if (!grp[g].empty()) { build_group(g); stage0_send(batch); }
++        for (int step = 1; step <= ntg; ++step) {
++            for (int g = 0; g < groups; ++g) {
++                if (grp[g].empty()) continue;
++                std::vector<int32_t> toks; stage0_recv(toks); apply(g, toks);
++                if (step < ntg) { build_group(g); stage0_send(batch); }
++            }
++        }
++    } else {
++        for (int step = 0; step < ntg; ++step) {
++            for (int g = 0; g < groups; ++g) {
++                if (grp[g].empty()) continue;
++                build_group(g); std::vector<int32_t> toks; local_run(batch, toks); apply(g, toks);
++            }
++        }
++    }
++    const double t_tg = (ggml_time_us() - t_tg0) / 1e6;
++
++    std::string s0;
++    for (auto t : gen0) s0 += common_token_to_piece(ctx, t);
++    std::string ids;
++    for (auto t : gen0) ids += std::to_string(t) + " ";
++    LOG("seq0 ids: %s\n", ids.c_str());
++    LOG("seq0 continuation: %s\n", s0.c_str());
++    LOG("RESULT role=%d np=%d npp=%d ntg=%d groups=%d f32=%d | prefill %.2f s (%.1f tok/s) | decode %.3f s, %.2f tok/s total\n",
++        role, np, npp, ntg, groups, f32 ? 1 : 0, t_pp, np * npp / t_pp, t_tg, np * (double) ntg / t_tg);
++
++    if (role == 0) { msg_hdr h = { -2, 0, 0, 0 }; xsend(fd, &h, sizeof(h)); close(fd); }
++    llama_free(ctx); llama_model_free(model); llama_backend_free();
++    return 0;
++}
+-- 
+2.43.0
+

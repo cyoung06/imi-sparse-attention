@@ -1,0 +1,146 @@
+From d05af73312cd9bfdb85f6c5731708f4c8094f2c1 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Sat, 21 Nov 2026 16:50:18 +0000
+Subject: [PATCH 32/36] two-host pipeline: fire-and-forget mirrored memory ops
+ and checkpoint saves (client-assigned ids); O(n) nth_element top-k for small
+ k; all hardware threads for parallel sampling. 128 slots: 645 tok/s (400-tok
+ gens), 715 (1200-tok gens)
+
+---
+ src/llama-pp-remote.cpp         | 29 ++++++++++++++++++++---------
+ src/llama-pp-remote.h           |  1 +
+ src/llama-sampler.cpp           |  6 +++++-
+ tools/pp-bench/pp-bench.cpp     |  6 +++---
+ tools/server/server-context.cpp |  2 +-
+ 5 files changed, 30 insertions(+), 14 deletions(-)
+
+diff --git a/src/llama-pp-remote.cpp b/src/llama-pp-remote.cpp
+index cd9de928f..d33db3868 100644
+--- a/src/llama-pp-remote.cpp
++++ b/src/llama-pp-remote.cpp
+@@ -229,36 +229,47 @@ void llama_pp_remote::embd(const llama_ubatch & ub, int32_t n_embd, std::vector<
+     }
+ }
+ 
++// Memory ops and checkpoint saves are fire-and-forget (header word 5 = 1): the stage-0 host applies them in FIFO
++// order after everything sent before, which is the same point in the token stream as here. No round trip, and the
++// presubmit pipeline keeps flowing.
+ void llama_pp_remote::clear(bool data) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_CLEAR, data ? 1 : 0, 0, 0, 0, 0 }; call(h);
++    const int32_t h[6] = { OP_CLEAR, data ? 1 : 0, 0, 0, 0, 1 }; xsend(h, sizeof(h));
+ }
+ bool llama_pp_remote::seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_SEQ_RM, seq, p0, p1, 0, 0 }; return call(h) != 0;
++    const int32_t h[6] = { OP_SEQ_RM, seq, p0, p1, 0, 1 }; xsend(h, sizeof(h));
++    return true; // only called after the local seq_rm succeeded; both hosts hold the same cells for seq
+ }
+ void llama_pp_remote::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_SEQ_CP, src, dst, p0, p1, 0 }; call(h);
++    const int32_t h[6] = { OP_SEQ_CP, src, dst, p0, p1, 1 }; xsend(h, sizeof(h));
+ }
+ void llama_pp_remote::seq_keep(llama_seq_id seq) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_SEQ_KEEP, seq, 0, 0, 0, 0 }; call(h);
++    const int32_t h[6] = { OP_SEQ_KEEP, seq, 0, 0, 0, 1 }; xsend(h, sizeof(h));
+ }
+ void llama_pp_remote::seq_add(llama_seq_id seq, llama_pos p0, llama_pos p1, llama_pos delta) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_SEQ_ADD, seq, p0, p1, delta, 0 }; call(h);
++    const int32_t h[6] = { OP_SEQ_ADD, seq, p0, p1, delta, 1 }; xsend(h, sizeof(h));
+ }
+ void llama_pp_remote::seq_div(llama_seq_id seq, llama_pos p0, llama_pos p1, int d) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    const int32_t h[6] = { OP_SEQ_DIV, seq, p0, p1, d, 0 }; call(h);
++    const int32_t h[6] = { OP_SEQ_DIV, seq, p0, p1, d, 1 }; xsend(h, sizeof(h));
+ }
+ uint64_t llama_pp_remote::state_save(llama_seq_id seq, uint32_t flags) {
+     std::lock_guard<std::mutex> lock(mtx_);
+-    drain_locked(n_embd_);
+-    const int32_t h[6] = { OP_STATE_SAVE, seq, (int32_t) flags, 0, 0, 0 };
++    // ids are assigned here so the save needs no reply; a presubmitted token of this sequence would be included by
++    // the stage-0 save but not by the local one, so wait for those first (rare: checkpoints are taken at prompt time)
++    for (const auto & p : queue_) {
++        for (auto k : p.keys) {
++            if ((int32_t) (k >> 32) == seq) { drain_locked(n_embd_); goto drained; }
++        }
++    }
++drained:
++    const uint64_t id = ++next_ckpt_id_;
++    const int32_t h[6] = { OP_STATE_SAVE, seq, (int32_t) flags, (int32_t) (id & 0xffffffffu), (int32_t) (id >> 32), 1 };
+     xsend(h, sizeof(h));
+-    uint64_t id; xrecv(&id, sizeof(id));
+     return id;
+ }
+ void llama_pp_remote::state_load(uint64_t id, llama_seq_id seq, uint32_t flags) {
+diff --git a/src/llama-pp-remote.h b/src/llama-pp-remote.h
+index 56bd56f90..a2174ae7c 100644
+--- a/src/llama-pp-remote.h
++++ b/src/llama-pp-remote.h
+@@ -70,4 +70,5 @@ private:
+     void recv_rows(pending & p, int32_t n_embd);
+     void drain_locked(int32_t n_embd);
+     int32_t n_embd_ = 0;
++    uint64_t next_ckpt_id_ = 0;
+ };
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..1ec5ee3e3 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -197,7 +197,11 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
+     };
+ 
+     if (npartial <= 128) {
+-        std::partial_sort(cur_p->data, cur_p->data + npartial, cur_p->data + cur_p->size, comp);
++        // O(n) selection, then sort only the k winners (partial_sort is O(n log k) over the full 248K vocab)
++        if ((size_t) npartial < cur_p->size) {
++            std::nth_element(cur_p->data, cur_p->data + npartial - 1, cur_p->data + cur_p->size, comp);
++        }
++        std::sort(cur_p->data, cur_p->data + npartial, comp);
+ 
+         cur_p->size = npartial;
+         cur_p->sorted = true;
+diff --git a/tools/pp-bench/pp-bench.cpp b/tools/pp-bench/pp-bench.cpp
+index 7e0ba794f..3a7b83248 100644
+--- a/tools/pp-bench/pp-bench.cpp
++++ b/tools/pp-bench/pp-bench.cpp
+@@ -173,10 +173,10 @@ int main(int argc, char ** argv) {
+                         const size_t sz = llama_state_seq_get_size_ext(ctx, h[1], (llama_state_seq_flags) h[2]);
+                         std::vector<uint8_t> blob(sz);
+                         blob.resize(llama_state_seq_get_data_ext(ctx, blob.data(), sz, h[1], (llama_state_seq_flags) h[2]));
+-                        const uint64_t id = next_id++;
++                        const uint64_t id = h[5] ? ((uint64_t) (uint32_t) h[3] | ((uint64_t) (uint32_t) h[4] << 32)) : next_id++;
+                         ckpt[id] = std::move(blob);
+                         while (ckpt.size() > max_ckpt) ckpt.erase(ckpt.begin());
+-                        xsend(fd, &id, sizeof(id));
++                        if (!h[5]) xsend(fd, &id, sizeof(id));
+                         continue;
+                     }
+                     case OP_STATE_LOAD: {
+@@ -190,7 +190,7 @@ int main(int argc, char ** argv) {
+                     case OP_QUIT: alive = false; break;
+                     default: LOG_ERR("stage0 service: bad op %d\n", h[0]); alive = false; break;
+                 }
+-                if (alive) xsend(fd, &r, 4);
++                if (alive && !(h[0] != OP_STATE_LOAD && h[5] == 1)) xsend(fd, &r, 4); // word 5 = 1: fire-and-forget
+             }
+             close(fd);
+             LOG_INF("stage0 service: client disconnected\n");
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0bec3a42a..f0649ec19 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4795,7 +4795,7 @@ private:
+             if (par.size() >= 2) {
+                 // synchronize and reorder outputs on this thread before concurrent reads
+                 llama_get_logits_ith(par[0]->ctx_tgt, par[0]->i_batch - off);
+-                const int nth = (int) std::min<size_t>(par.size(), std::max(1u, std::thread::hardware_concurrency() / 2));
++                const int nth = (int) std::min<size_t>(par.size(), std::max(1u, std::thread::hardware_concurrency()));
+                 std::vector<std::thread> workers;
+                 workers.reserve(nth);
+                 for (int t = 0; t < nth; ++t) {
+-- 
+2.43.0
+

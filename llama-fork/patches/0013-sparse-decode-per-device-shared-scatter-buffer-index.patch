@@ -1,0 +1,98 @@
+From 4a487fb0c696c9eae0dea8fbf78f1ce4a1910644 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 13:40:55 +0000
+Subject: [PATCH 13/36] sparse decode: per-device shared scatter buffer, index
+ sized to cache (fixes OOM)
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu | 38 +++++++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index 745669f3b..89629b011 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -8,6 +8,7 @@
+ #include "imi-lib.h"
+ #include "quest-lib.h"
+ #include <map>
++#include <algorithm>
+ #include <mutex>
+ #include <vector>
+ #include <cstdlib>
+@@ -46,6 +47,7 @@ struct sparse_state {
+ };
+ 
+ static std::mutex g_sp_mtx;
++static std::map<int, std::pair<half *, size_t>> g_sp_full; // per device: scattered mask buffer, capacity (elements)
+ static std::map<std::pair<int, const void *>, sparse_state> g_sp;
+ 
+ static int sp_env(const char * name, int def) { const char * e = getenv(name); return e ? atoi(e) : def; }
+@@ -119,8 +121,10 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         return false;
+     }
+     const int n_kv = (int) K->ne[1];
++    const int n_max = (int) std::min<int64_t>(N_MAX, K->view_src ? K->view_src->ne[1] : K->ne[1]);
++    { static bool once = false; if (!once) { once = true; fprintf(stderr, "[sparse] n_max %d (cache cells), n_kv %d\n", n_max, n_kv); } }
+     const int ctx_per_seq = rows ? (int) rows->ne[0] : n_kv;
+-    if (ctx_per_seq < min_ctx || n_kv > N_MAX) {
++    if (ctx_per_seq < min_ctx || n_kv > n_max) {
+         return false;
+     }
+ 
+@@ -134,22 +138,34 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const half * mk = (const half *) mask->data;
+     size_t mstride = mask->nb[1] / sizeof(half);
+     if (rows) {
+-        if (!st->full) {
+-            cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
+-            CUDA_CHECK(cudaStreamIsCapturing(stream, &cs0));
+-            if (cs0 != cudaStreamCaptureStatusNone) {
+-                return false;
++        {
++            // one buffer per device shared by all layers (layers run sequentially on the device stream)
++            std::lock_guard<std::mutex> lock(g_sp_mtx);
++            auto & fb = g_sp_full[ctx.device];
++            const size_t need = (size_t) n_seq * n_max;
++            if (fb.second < need) {
++                cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
++                CUDA_CHECK(cudaStreamIsCapturing(stream, &cs0));
++                if (cs0 != cudaStreamCaptureStatusNone) {
++                    return false;
++                }
++                if (fb.first) {
++                    CUDA_CHECK(cudaStreamSynchronize(stream));
++                    CUDA_CHECK(cudaFree(fb.first));
++                }
++                CUDA_CHECK(cudaMalloc(&fb.first, need * sizeof(half)));
++                fb.second = need;
+             }
+-            CUDA_CHECK(cudaMalloc(&st->full, (size_t) 32 * N_MAX * sizeof(half)));
++            st->full = fb.first;
+         }
+         const dim3 gf((n_kv + 255) / 256 < 512 ? (n_kv + 255) / 256 : 512, n_seq);
+-        sp_fill_ninf<<<gf, 256, 0, stream>>>(st->full, n_kv, (size_t) N_MAX);
++        sp_fill_ninf<<<gf, 256, 0, stream>>>(st->full, n_kv, (size_t) n_max);
+         const int n_rows = (int) rows->ne[0];
+         const dim3 gs((n_rows + 255) / 256 < 512 ? (n_rows + 255) / 256 : 512, n_seq);
+-        sp_scatter_rows<<<gs, 256, 0, stream>>>(st->full, (size_t) N_MAX, (const int32_t *) rows->data, rows->nb[1] / sizeof(int32_t),
++        sp_scatter_rows<<<gs, 256, 0, stream>>>(st->full, (size_t) n_max, (const int32_t *) rows->data, rows->nb[1] / sizeof(int32_t),
+                                                mk, mask->nb[3] / sizeof(half), n_rows, n_kv);
+         mk = st->full;
+-        mstride = N_MAX;
++        mstride = n_max;
+     }
+ 
+     const bool need_build = !st->built || st->n_seq != n_seq || n_kv < st->n_kv;
+@@ -159,7 +175,7 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         if (cs != cudaStreamCaptureStatusNone) {
+             return false; // cannot allocate/build while capturing: dense FA for this step
+         }
+-        const size_t bytes = mode == SPARSE_IMI ? imi_index_bytes(N_MAX) : quest_index_bytes(N_MAX);
++        const size_t bytes = mode == SPARSE_IMI ? imi_index_bytes(n_max) : quest_index_bytes(n_max);
+         while ((int) st->ws.size() < n_seq) {
+             void * p = nullptr;
+             CUDA_CHECK(cudaMalloc(&p, bytes));
+-- 
+2.43.0
+

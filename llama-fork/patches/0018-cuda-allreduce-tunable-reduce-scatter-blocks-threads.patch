@@ -1,0 +1,53 @@
+From 59d493aed5b8a24d570179b8027cc361191c26b9 Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 14:14:52 +0000
+Subject: [PATCH 18/36] cuda allreduce: tunable reduce-scatter blocks/threads
+ (no measurable effect at np8)
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 123c7751a..dfb52364f 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -74,7 +74,8 @@ static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;
+ // Number of blocks the chunked kernel launches with.  Each block stripes a
+ // disjoint slice of the data and synchronizes through its own arrival-token
+ // slot so multiple SMs can pump PCIe stores in parallel.
+-static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
++static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 32; // max blocks (arrival slots); the classic kernel launches GGML_CUDA_AR_CLASSIC_BLOCKS
++static constexpr int GGML_CUDA_AR_CLASSIC_BLOCKS = 8;
+ 
+ // ---------------------------------------------------------------------------
+ // Chunked kernel AllReduce -- 2 GPUs, supports float, half, and bfloat16.
+@@ -1076,6 +1077,8 @@ bool ggml_cuda_ar_allreduce(
+             // reduce-scatter + all-gather for large chunks (fewer PCIe reads; one extra barrier)
+             static const size_t rs_min = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_MIN", 16384);
+             const bool use_rs = n > 2 && rs_min > 0 && chunk_elems >= rs_min;
++            static const int rs_blocks  = std::min<int>(GGML_CUDA_AR_KERNEL_BLOCKS, (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_BLOCKS", 8));
++            static const int rs_threads = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_RS_THREADS", 256);
+             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+ 
+             for (int i = 0; i < n; ++i) {
+@@ -1101,14 +1104,14 @@ bool ggml_cuda_ar_allreduce(
+                         peers_tbl.arrival[r] = ggml_cuda_ar_arrival_ptr(p, slot, r); \
+                     } \
+                     if (use_rs && 2 * chunk_elems * sizeof(T_wire) <= p->buf_bytes) { \
+-                        ggml_cuda_ar_rs_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
++                        ggml_cuda_ar_rs_kernel<T_dst, T_wire><<<dim3(rs_blocks), dim3(rs_threads), 0, stream>>>( \
+                             reinterpret_cast<const T_dst *>(data), \
+                             reinterpret_cast<T_dst *>(data), \
+                             peers_tbl, i, n, \
+                             static_cast<int>(chunk_elems), \
+                             token); \
+                     } else { \
+-                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
++                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_CLASSIC_BLOCKS), dim3(256), 0, stream>>>( \
+                         reinterpret_cast<const T_dst *>(data), \
+                         reinterpret_cast<T_dst *>(data), \
+                         peers_tbl, i, n, \
+-- 
+2.43.0
+

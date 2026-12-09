@@ -1,0 +1,33 @@
+From 6886f7b40a7cbf279b262d793050706f6f91dbfa Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 22:02:38 +0000
+Subject: [PATCH 27/36] sparse hook: print free memory after index build
+
+---
+ ggml/src/ggml-cuda/imi-decode.cu | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/imi-decode.cu b/ggml/src/ggml-cuda/imi-decode.cu
+index 11e23a9f0..8a88986ce 100644
+--- a/ggml/src/ggml-cuda/imi-decode.cu
++++ b/ggml/src/ggml-cuda/imi-decode.cu
+@@ -278,6 +278,16 @@ bool ggml_cuda_imi_decode_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+                 imi_cache_init(st->cache[s2], n_max, CACHE_C, stream); // cell contents may have changed: start cold
+             }
+         }
++        {
++            static int printed = 0;
++            if (printed < 4) {
++                size_t fr = 0, tot = 0;
++                CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
++                fprintf(stderr, "[sparse] dev%d built layer index for %d seqs (n_max %d, C %d): free %.0f MiB\n",
++                        ctx.device, n_seq, n_max, cached ? CACHE_C : 0, fr / 1048576.0);
++                printed++;
++            }
++        }
+         st->n_seq = n_seq;
+         st->n_kv  = n_kv;
+         st->built = true;
+-- 
+2.43.0
+

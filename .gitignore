@@ -1,0 +1,16 @@
+# Local-only / scratch / nested repos
+.claude/
+.DS_Store
+__pycache__/
+*.pyc
+rt-topk/
+eval/results/
+SESSION_SUMMARY.md
+SESSION_SUMMARY_2.md
+SESSION_TIMELINE.md
+TA_SUMMARY_ko.md
+SUMMARY.md
+APPROACH.md
+chat.py
+grid_results.jsonl
+llama-fork/imi-decode-full.diff

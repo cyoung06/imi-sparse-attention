@@ -1,0 +1,159 @@
+From 6469a5ce2ea933f92e68dacde8edbc48d1cf0eca Mon Sep 17 00:00:00 2001
+From: syeyoung <syeyoung@localhost>
+Date: Thu, 19 Nov 2026 14:06:28 +0000
+Subject: [PATCH 17/36] q35: defer recurrent-state gather into the GDN fusion
+ (in-place state reads, conditional gather for moved rows); np8 +3.5%
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu     | 46 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qwen35-fused.cu  | 22 +++++++++++++-
+ ggml/src/ggml-cuda/qwen35-fused.cuh |  7 +++++
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a18e8a935..42d783f82 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4461,6 +4461,20 @@ static bool q35_is_unary(const ggml_tensor * t, ggml_unary_op op) {
+ }
+ 
+ // F_A: starts at CONCAT(conv_state, x)
++// recurrent-state GET_ROWS deferred from the conv fusion window to the GDN fusion (per device)
++static ggml_tensor * q35_deferred_gr[GGML_CUDA_MAX_DEVICES] = {};
++static bool q35_defer_enabled() {
++    static const bool en = getenv("GGML_CUDA_NO_Q35_DEFER") == nullptr;
++    return en;
++}
++static void q35_flush_deferred(ggml_backend_cuda_context * ctx) {
++    ggml_tensor * gr = q35_deferred_gr[ctx->device];
++    if (gr) {
++        q35_deferred_gr[ctx->device] = nullptr;
++        ggml_cuda_compute_forward(*ctx, gr);
++    }
++}
++
+ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i) {
+     ggml_tensor * cat = g->nodes[i];
+     if (cat->op != GGML_OP_CONCAT || cat->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cat, 0) != 0 ||
+@@ -4595,6 +4609,14 @@ static int q35_try_conv_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     // chain inputs (e.g. the gathered conv state) may share memory with passthrough outputs
+     // allocated later in the graph, so passthrough nodes must run after the fused kernel
+     for (ggml_tensor * n : passthrough) {
++        // large recurrent-state gather: defer to the GDN fusion, which mostly reads the state in place
++        if (q35_defer_enabled() && n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_F32 && n->src[0]->type == GGML_TYPE_F32 &&
++            n->src[1]->type == GGML_TYPE_I32 && n->ne[0] >= 65536 && n->ne[2] == 1 && n->ne[3] == 1 &&
++            ggml_is_contiguous(n) && ggml_is_contiguous(n->src[0]) && n->src[0]->ne[0] == n->ne[0] &&
++            q35_deferred_gr[ctx->device] == nullptr) {
++            q35_deferred_gr[ctx->device] = n;
++            continue;
++        }
+         ggml_cuda_compute_forward(*ctx, n);
+     }
+     return end - i;
+@@ -4700,6 +4722,20 @@ static int q35_try_gdn_fusion(ggml_backend_cuda_context * ctx, ggml_cgraph * g,
+     a.beta_stride = braw->nb[1] / sizeof(float);
+     a.state_in = (const float *) s->data;
+     a.state_out = cache.data;
++    ggml_tensor * gr = q35_deferred_gr[ctx->device];
++    if (gr != nullptr && q35_base(s) == gr && gr->data == s->data && cache.slot_stride == 0) {
++        const ggml_tensor * csrc = gr->src[0];
++        const int64_t D = S_v * S_v * H;
++        const char * cbase = (const char *) csrc->data;
++        const ptrdiff_t off = (const char *) cache.data - cbase;
++        if (csrc->ne[0] == D && csrc->nb[1] == (size_t) D * sizeof(float) && gr->src[1]->ne[0] == NS &&
++            off >= 0 && off % (D * (ptrdiff_t) sizeof(float)) == 0) {
++            a.ids   = (const int32_t *) gr->src[1]->data;
++            a.slot0 = off / (D * (ptrdiff_t) sizeof(float));
++            ggml_cuda_q35_cond_gather_launch((const float *) csrc->data, a.ids, a.slot0, (float *) gr->data, D, (int) NS, ctx->stream());
++            q35_deferred_gr[ctx->device] = nullptr;
++        }
++    }
+     a.attn = (float *) gdn->data;
+     a.norm_w = (const float *) nw->data;
+     a.z = (const float *) zv->data;
+@@ -5814,6 +5850,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
++                if (nodes_to_skip == 0 && q35_deferred_gr[cuda_ctx->device] != nullptr) {
++                    for (int si = 0; si < GGML_MAX_SRC && node->src[si]; ++si) {
++                        if (q35_base(node->src[si]) == q35_deferred_gr[cuda_ctx->device]) {
++                            q35_flush_deferred(cuda_ctx);
++                            break;
++                        }
++                    }
++                }
++
+                 if (nodes_to_skip != 0) {
+ #ifdef GGML_CUDA_DEBUG
+                     const int last_fused = i + nodes_to_skip;
+@@ -5851,6 +5896,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     try_launch_concurrent_event(node);
+                }
+             }
++            q35_flush_deferred(cuda_ctx); // never leave a deferred gather unexecuted
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cu b/ggml/src/ggml-cuda/qwen35-fused.cu
+index 36af73a6a..55c19b9e5 100644
+--- a/ggml/src/ggml-cuda/qwen35-fused.cu
++++ b/ggml/src/ggml-cuda/qwen35-fused.cu
+@@ -98,7 +98,8 @@ q35_gdn_kernel(ggml_cuda_q35_gdn_args a, unsigned int * counters) {
+     const float braw  = a.beta_raw[h * a.beta_stride];
+     const float beta  = 1.0f / (1.0f + expf(-braw));
+ 
+-    const float * S_in = a.state_in + (int64_t) h * Q35_SV * Q35_SV + (int64_t) col * Q35_SV;
++    const float * S_base = (a.ids != nullptr && a.ids[blockIdx.y] == a.slot0 + blockIdx.y) ? a.state_out : a.state_in;
++    const float * S_in = S_base + (int64_t) h * Q35_SV * Q35_SV + (int64_t) col * Q35_SV;
+     float *       S_out = a.state_out + (int64_t) h * Q35_SV * Q35_SV + (int64_t) col * Q35_SV;
+ 
+     float s[Q35_ROWS_PER_LANE];
+@@ -178,6 +179,25 @@ q35_gdn_kernel(ggml_cuda_q35_gdn_args a, unsigned int * counters) {
+     }
+ }
+ 
++static __global__ void q35_cond_gather_kernel(const float * cache, const int32_t * ids, int64_t slot0, float * gathered, int64_t D) {
++    const int sq = blockIdx.y;
++    const int64_t src = ids[sq];
++    if (src == slot0 + sq) {
++        return; // read in place by the gdn kernel
++    }
++    const float4 * s4 = (const float4 *) (cache + src * D);
++    float4 *       d4 = (float4 *) (gathered + (int64_t) sq * D);
++    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < D / 4; i += (int64_t) gridDim.x * blockDim.x) {
++        d4[i] = s4[i];
++    }
++}
++
++void ggml_cuda_q35_cond_gather_launch(const float * cache, const int32_t * ids, int64_t slot0, float * gathered,
++                                      int64_t D, int n_seq, cudaStream_t stream) {
++    GGML_ASSERT(D % 4 == 0);
++    q35_cond_gather_kernel<<<dim3(64, n_seq), 256, 0, stream>>>(cache, ids, slot0, gathered, D);
++}
++
+ void ggml_cuda_q35_gdn_launch(const ggml_cuda_q35_gdn_args & args, int device, cudaStream_t stream) {
+     static unsigned int * counters[GGML_CUDA_MAX_DEVICES] = {};
+     if (counters[device] == nullptr) {
+diff --git a/ggml/src/ggml-cuda/qwen35-fused.cuh b/ggml/src/ggml-cuda/qwen35-fused.cuh
+index 5cf1e284e..307b37116 100644
+--- a/ggml/src/ggml-cuda/qwen35-fused.cuh
++++ b/ggml/src/ggml-cuda/qwen35-fused.cuh
+@@ -55,7 +55,14 @@ struct ggml_cuda_q35_gdn_args {
+     // batched decode (strides in floats)
+     int           n_seq = 1;
+     int64_t       q_s = 0, v_s = 0, al_s = 0, be_s = 0, si_s = 0, so_s = 0, at_s = 0, z_s = 0, out_s = 0;
++    // deferred state gather: sequence sq reads its state in place from the cache (state_out row) when
++    // ids[sq] == slot0 + sq, else from state_in (filled by ggml_cuda_q35_cond_gather_launch)
++    const int32_t * ids   = nullptr;
++    int64_t         slot0 = 0;
+ };
++// copy cache rows ids[sq] -> gathered[sq] only where ids[sq] != slot0 + sq (row = D floats)
++void ggml_cuda_q35_cond_gather_launch(const float * cache, const int32_t * ids, int64_t slot0, float * gathered,
++                                      int64_t D, int n_seq, cudaStream_t stream);
+ 
+ void ggml_cuda_q35_conv_launch(const ggml_cuda_q35_conv_args & args, cudaStream_t stream);
+ void ggml_cuda_q35_gdn_launch(const ggml_cuda_q35_gdn_args & args, int device, cudaStream_t stream);
+-- 
+2.43.0
+
