@@ -163,7 +163,8 @@ def make_val(rng: random.Random) -> str:
 
 
 def generate_sample(task: str, sample_idx: int, target_ctx: int, tok_per_sent: float, seed: int) -> dict:
-    rng = random.Random(seed * 100003 + hash(task) % 99991 + sample_idx * 997)
+    task_h = sum((i + 1) * ord(ch) for i, ch in enumerate(task))
+    rng = random.Random(seed * 100003 + task_h * 9973 + sample_idx * 997)
 
     if task == "niah_single":
         depth = rng.uniform(0.05, 0.95)

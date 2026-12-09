@@ -336,6 +336,63 @@ __device__ void phase0_status(void* const* wsa, int n_units, int h_kv,
     CommonState* st0 = reinterpret_cast<CommonState*>(wsa[0]);
     const int span = (n_kv + (int)NB - 1) / (int)NB;
 
+    // Fix #3: O(1)-in-N Phase-0 fast-path for contiguous decode (avoids O(N) mask scan at 256K-1M).
+    // Safe whenever previous step was contiguous (prev_hi == prev_valid > 0), cache didn't shrink,
+    // and [prev_hi .. n_kv) only appends contiguous valid cells (plus optional padded -inf tail).
+    bool all_fast = !build;
+    if (all_fast) {
+        for (int u = 0; u < n_units; u += h_kv) {
+            CommonState* st = reinterpret_cast<CommonState*>(wsa[u]);
+            const int prev_hi = __ldcg(&st->hi);
+            const int prev_v  = __ldcg(&st->n_valid);
+            const int sq = u / h_kv;
+            const __half* mask = mask0 + (size_t)sq * mstride + st->base;
+            if (prev_hi <= 0 || prev_hi != prev_v || n_kv < prev_hi || (n_kv - prev_hi) > 512 || !VALID(mask, prev_hi - 1)) {
+                all_fast = false;
+                break;
+            }
+            int hi_new = prev_hi;
+            while (hi_new < n_kv && VALID(mask, hi_new)) ++hi_new;
+            for (int c = hi_new; c < n_kv; ++c) {
+                if (VALID(mask, c)) { all_fast = false; break; }
+            }
+            if (!all_fast) break;
+        }
+    }
+    if (all_fast) {
+        for (int u = 0; u < n_units; ++u) {
+            CommonState* st = reinterpret_cast<CommonState*>(wsa[u]);
+            const int prev_hi = __ldcg(&st->hi);
+            const int sq = u / h_kv;
+            const __half* mask = mask0 + (size_t)sq * mstride + st->base;
+            int hi_new = prev_hi;
+            while (hi_new < n_kv && VALID(mask, hi_new)) ++hi_new;
+            const int wcut = max(0, hi_new - W);
+            const int ni = __ldcg(&st->n_indexed);
+            const int tgt = page_align > 1 ? (hi_new / page_align) * page_align : hi_new;
+            if (tid == 0) {
+                s_hi[u] = hi_new;
+                s_wcut[u] = wcut;
+                s_nidx[u] = ni;
+                s_due[u] = (tgt - ni >= max(U, 1)) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+        grid_barrier(st0, NB);
+        if (b == 0 && tid == 0) {
+            for (int u = 0; u < n_units; ++u) {
+                CommonState* st = reinterpret_cast<CommonState*>(wsa[u]);
+                st->n_rows = 0;
+                st->n_valid = s_hi[u];
+                st->hi = s_hi[u];
+                st->wcut = s_wcut[u];
+                st->due = s_due[u];
+            }
+        }
+        grid_barrier(st0, NB);
+        return;
+    }
+
     for (int u = 0; u < n_units; ++u) {
         void* ws = wsa[u];
         CommonState* st = reinterpret_cast<CommonState*>(ws);

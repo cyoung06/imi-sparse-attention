@@ -109,7 +109,8 @@ def build_haystack(rng: random.Random, target_ctx: int, tok_per_sent: float, ins
 
 
 def make_sample(task: str, idx: int, target_ctx: int, tok_per_sent: float, seed: int) -> dict:
-    rng = random.Random(seed * 99991 + hash(task) % 7919 + idx * 1013)
+    task_h = sum((i + 1) * ord(ch) for i, ch in enumerate(task))
+    rng = random.Random(seed * 99991 + task_h * 7919 + idx * 1013)
 
     if task == "nolima":
         # Pick 1 target + 3 distractor people at spread depths
@@ -163,7 +164,7 @@ def make_sample(task: str, idx: int, target_ctx: int, tok_per_sent: float, seed:
             f"Question: For {proj}, list (1) the material of its {comp}, (2) its mass budget, "
             f"(3) the engineering lead, and (4) the final assembly site."
         )
-        return {"task": task, "sample_idx": idx, "prompt": prompt, "targets": [mat, mass, lead, site], "max_tokens": 80}
+        return {"task": task, "sample_idx": idx, "prompt": prompt, "targets": [mat, mass, lead, site], "max_tokens": 160}
 
     raise ValueError(f"Unknown task: {task}")
 
