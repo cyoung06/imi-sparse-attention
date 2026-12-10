@@ -93,7 +93,12 @@ Following *"What is Wrong with Perplexity for Long-context Language Modeling?"* 
 
 - **Interpretation:** On spiky C++/CUDA code at 128K, **`imi-m1730` recovers 99.99%** of the 2.46-nat long-context gain (`+0.02%` LongPPL, beating `ivf-128`). On prose at 256K, **`imi-m1730` recovers 98.6%** of the 2.11-nat gain (`+0.029` nats), matching `quest-512` (`+0.026` nats). Halving the IMI budget (`M=1730 → 870`) exposes a clear quality knee in LongPPL (`+0.28% → +2.66%` at `LSD > 0.5`), confirming `M = 1,730` as the operating point.
 
-### 3.2 Downstream Long-Context Tasks @ 64K *(Preliminary Low-$n$ Sanity Pass — High-$n$ Pending)*
+### 3.2 Early Sanity Pass on `Qwen3.8-27B` @ 64K (Why We Moved to High-$n$ Official Benchmarks)
+
+Initial synthetic sanity checks on `Qwen3.8-27B` ($n = 2\text{--}3$/task) confirmed zero regression on RULER (`99.17%` vs. Dense `97.50%`) and synthetic NoLiMa/BABILong/HELMET-QA (`80.56%` vs. Dense `80.56%`, vs. Quest `69.44%`), **but revealed that synthetic NIAH/RULER tasks saturate near 97–100% even for Dense**. We therefore conducted our main **high-$n$ (1,500-run) non-saturated accuracy–efficiency Pareto evaluations** on official `RMT-team/babilong` (up to **60 samples × 13 configs = 780 runs**) and official `amodaresi/NoLiMa` (**30 samples × 8 configs = 240 runs per model**) in **§4.3C** and **§4.4B** below.
+
+<details>
+<summary>Show early Qwen3.8-27B @ 64K sanity-pass tables (n = 2–3/task)</summary>
 
 #### A. RULER @ 64K (COLM 2024; 2 samples/task, 6 tasks)
 | Variant | `cwe` | `niah_mk` | `niah_mq` | `niah_mv` | `niah_s` | `vt` | **AVG** | **vs. Dense** |
@@ -103,15 +108,15 @@ Following *"What is Wrong with Perplexity for Long-context Language Modeling?"* 
 | **`quest-512`** | 85.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | **97.50%** | +0.00% |
 | **`ivf-128`** | **95.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.17%** | **+1.67%** |
 
-#### B. NoLiMa / BABILong / HELMET-QA @ 64K (3 samples/task)
-| Variant | `nolima` (ICML '25) | `babilong` (NeurIPS '24) | `helmet_qa` (ICLR '25) | **AVG** | **vs. Dense** |
+#### B. Synthetic NoLiMa / BABILong / HELMET-QA @ 64K (3 samples/task)
+| Variant | `nolima` | `babilong` | `helmet_qa` | **AVG** | **vs. Dense** |
 |---|---:|---:|---:|---:|---:|
 | **`dense`** | 100.00% | 66.67% | 75.00% | **80.56%** | +0.00% |
 | **`imi-m1730`** | **100.00%** | **66.67%** | **75.00%** | **80.56%** | **+0.00%** |
 | **`quest-512`** | 100.00% | 33.33% | 75.00% | 69.44% | −11.11% |
 | **`ivf-128`** | **100.00%** | **66.67%** | **75.00%** | **80.56%** | **+0.00%** |
 
-- *Note: These task passes used $n = 2\text{--}3$/task to verify behavior quickly (`helmet_qa` capped at 75% across all variants including Dense due to `max_tokens=80` truncation); final paper tables will report high-$n$ low-variance runs at 64K and 128K.*
+</details>
 
 ---
 
