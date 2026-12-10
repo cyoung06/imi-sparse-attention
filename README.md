@@ -209,10 +209,11 @@ Generalized `sparse-d128.cu` (`IMI`, `Quest`, `IVF`) verified exact against Dens
 |---|---:|---:|---:|---:|---|
 | **64K × 1** (64K) | 127.91 | 115.44 | 125.40 | **128.62** | −9.7% / −7.9% / −10.2% |
 | **128K × 1** (128K) | 95.51 | **115.43** | 116.85 | **125.82** | **+20.9%** / −1.2% / −8.3% |
+| **512K × 1** (512K) | 33.56 | **70.32** | 69.01 | **83.34** | **+109.5% (2.10×)** / **+1.9%** / −15.6% |
 | **64K × 4** (256K) | 240.73 | **307.46** | 283.54 | **321.67** | **+27.7%** / **+8.4%** / −4.4% |
 | **128K × 4** (512K) | 149.10 | **293.29** | 250.73 | 285.16 | **+96.7% (1.97×)** / **+17.0%** / **+2.9%** |
 
-- **Takeaway:** From `64K × 1 → 128K × 1`, Dense drops `127.91 → 95.51 tok/s` while **`imi-m1730` stays literally flat (`115.44 → 115.43 tok/s`)**. At **`128K × 4` (524K total KV)**, **`imi-m1730` hits `293.29 tok/s` (1.97× vs. Dense)**, beating both **Quest (+17.0%)** and **IVF (+2.9%)** as **#1 fastest of all four methods**.
+- **Takeaway:** From `64K × 1 → 128K × 1`, Dense drops `127.91 → 95.51 tok/s` while **`imi-m1730` stays literally flat (`115.44 → 115.43 tok/s`)**. At **`512K × 1`**, **`imi-m1730` breaks 2× single-sequence speedup (`70.32` vs. `33.56 tok/s`, 2.10×, beating Quest by +1.9%)**. At **`128K × 4` (524K total KV)**, **`imi-m1730` hits `293.29 tok/s` (1.97× vs. Dense)**, beating both **Quest (+17.0%)** and **IVF (+2.9%)** as **#1 fastest of all four methods**.
 
 #### B. Official NoLiMa @ 36K & Official BABILong `qa2 + qa3` @ 64K (`144,416` sparse hits, `0` fallbacks)
 | Config | NoLiMa 36K (30 samp) | vs. Dense | BABILong 64K (30 samp) | vs. Dense | Med Dec (tok/s) |
@@ -224,6 +225,38 @@ Generalized `sparse-d128.cu` (`IMI`, `Quest`, `IVF`) verified exact against Dens
 | `quest:512` | 13.33% | +0.00% | 33.33% | +6.67% | 106.9 / 106.3 |
 | `quest:128` *(tight budget)* | 13.33% | +0.00% | **20.00%** | **−6.67%** | 106.9 / 106.7 |
 | `ivf:4000` / `ivf:1000` | 13.33% / 13.33% | +0.00% | 30.00% / 26.67% | +3.3% / +0.0% | 108.0 / 106.3 |
+
+#### C. LongPPL @ 128K Prose (4,096 tokens, 85 key tokens at `LSD > 1.0`, `fallbacks=0`)
+| Variant | Std PPL (4K tok) | **LongPPL (`LSD>1.0`, 85 tok)** | **vs. Dense** | **Key dNLL** | **Gain Recovered** |
+|---|---:|---:|---:|---:|---:|
+| **`dense_long`** | 9.0146 | **24.2750** | +0.00% | +0.0000 | 100.0% |
+| **`dense_short` ($W=1024$)** | 8.5110* | 148.7494 | +512.77% | +1.8128 | 0.0% |
+| **`imi-m1730`** | 9.4490 | **27.6228** | **+13.79%** | +0.1292 | **92.9%** |
+| **`quest-512`** | 9.0921 | 24.3978 | +0.51% | +0.0050 | 99.7% |
+| **`ivf-128`** | 9.4159 | 26.3596 | +8.59% | +0.0824 | 95.5% |
+
+*\*Note how `dense_short` actually looks better on Standard PPL (`8.51` vs `9.01`) while collapsing `+512.8%` on LongPPL — a textbook demonstration of the ICLR 2025 LongPPL finding.*
+
+---
+
+### 4.5 Extreme-Context Kernel Scaling (`32K → 1M` Tokens on RTX 3090) & Memory Profile
+
+![LongPPL Recovery and GPU Index Memory](figures/longppl_and_memory.png)
+
+*Figure 4: (A) LongPPL long-context dNLL recovery across all three model families (`92.9%–99.99%` for IMI); (B) GPU index VRAM per layer on TP4 from `32K → 1M` tokens (`27.8 MB` for IMI vs. `80.0 MB` for Quest at 1M — **2.9× smaller**).*
+
+Direct single-layer kernel benchmark (`H_kv=2, G=5, D=128`, high-entropy keys) on RTX 3090 up to **1,048,576 tokens**:
+
+| Context $N$ | `IMI-m1730` (µs/layer) | `Quest-512` (µs/layer) | `IVF-128` (µs/layer) | IMI Index VRAM | Quest Index VRAM |
+|---:|---:|---:|---:|---:|---:|
+| **32K** | 100.0 µs | 90.7 µs | 77.3 µs | 4.6 MB | 4.5 MB |
+| **64K** | 102.3 µs | 99.5 µs | 80.7 µs | 5.3 MB | 6.9 MB |
+| **128K** | **103.1 µs** | 118.7 µs | 81.7 µs | **6.8 MB** | 11.8 MB |
+| **256K** | 240.5 µs | 155.8 µs | 92.4 µs | **9.8 MB** | 21.5 MB |
+| **512K** | 330.8 µs | 227.2 µs | 99.9 µs | **15.8 MB** | 41.0 MB |
+| **1,024K (1M)** | 534.8 µs | 367.7 µs | 113.2 µs | **27.8 MB** | **80.0 MB (2.9×)** |
+
+- **Actionable systems finding for 512K–1M:** From `32K → 128K`, IMI is completely flat (`100.0 → 103.1 µs`) and beats Quest by `+15.1%`. Above `256K`, our current Array-of-Structures (`ImiBlk`, 384 B stride per 32-token bitmask word = 12.6 MB at 1M) exceeds the RTX 3090's 6 MB L2 cache during Phase-3 bitmap compaction. Splitting `bits` into a dedicated Structure-of-Arrays `uint32_t bits[N/32]` (only **128 KB at 1M**, 96× smaller) is a clean future optimization that keeps Phase 3 100% L2-resident up to 1M tokens.
 
 ---
 
@@ -239,9 +272,9 @@ Because IMI reads only ~2–4K rows per step with 52–77% step-to-step reuse an
 |---|---|---|---|---|
 | **Selection Complexity** | $O(N)$ | $O(N)$ | $O(N)$ | **$O(1)$ in $N$** |
 | **GPU Index Overhead** (per seq/layer @ 270K) | 0 MB | ~19 MB | ~3 MB | **~3 MB (~6× smaller than Quest)** |
-| **Peak Single-Seq Speedup** (`256K × 1`) | 1.00× | 1.52× | 1.63× | **1.54×** (+1.7% vs. Quest) |
+| **Peak Single-Seq Speedup** (`512K × 1` / `256K × 1`) | 1.00× | 1.52×–2.06× | 1.63×–2.48× | **1.54×–2.10× (beats Quest at 256K & 512K!)** |
 | **Peak Batched Speedup** (`128K × 4` / `64K × 4`) | 1.00× | 1.13×–1.68× | 1.25×–1.91× | **1.20×–1.97× (#1 at 512K KV on both Qwen3.8 & Llama-3.1!)** |
-| **LongPPL (ICLR '25, 4K tok)** | 0.00% | −0.9% to +10.9% | +0.5% to +6.9% | **+0.02% (Code) / +9.7% (Q2.5, beats Quest)** |
+| **LongPPL Recovery (ICLR '25, 3 models)** | 100% | 95.2%–100% | 95.5%–100% | **92.9%–99.99% (beats Quest on Qwen2.5)** |
 | **Extreme-Sparsity BABILong 64K** (`Q2.5` / `L3.1`) | 20.0% / 26.7% | 18.3% / 20.0% | 18.3% / 26.7% | **25.0% / 23.3% (strongest at ~2% KV)** |
 | **Official NoLiMa 36K** (`Q2.5` / `L3.1`) | 20.0% / 13.3% | 23.3% / 13.3% | 23.3% / 13.3% | **23.3% / 16.7% (zero drop down to `imi:200`)** |
 

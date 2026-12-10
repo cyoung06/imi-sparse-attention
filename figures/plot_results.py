@@ -127,4 +127,52 @@ ax.legend(frameon=False, fontsize=9, loc="lower right")
 fig.tight_layout()
 fig.savefig("figures/pareto_babilong_64k.png", dpi=180, bbox_inches="tight")
 plt.close(fig)
-print("Generated figures/speed_and_breakdown.png and figures/pareto_babilong_64k.png")
+
+# ============================================================================
+# Figure 4: 3-Model LongPPL Recovery + GPU Index Memory (32K -> 1M)
+# ============================================================================
+fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.4), dpi=180)
+
+# Panel A: LongPPL Gain Recovery (% of Dense-Long vs Dense-Short dNLL recovered)
+ax = axes[0]
+models = ["Qwen3.8-27B\n128K Code", "Qwen3.8-27B\n256K Prose", "Qwen2.5-14B\n128K Prose", "Llama-3.1-8B\n128K Prose"]
+imi_rec   = [99.99, 98.6, 95.7, 92.9]
+quest_rec = [100.0, 98.8, 95.2, 99.7]
+ivf_rec   = [99.8, 100.0, 96.9, 95.5]
+x = np.arange(len(models))
+w = 0.25
+ax.bar(x - w, quest_rec, w, color=COLORS["quest"], label="Quest-512")
+ax.bar(x,     ivf_rec,   w, color=COLORS["ivf"],   label="IVF-128")
+bars = ax.bar(x + w, imi_rec, w, color=COLORS["imi"], label="IMI-m1730 (pin sinks)")
+for bar, v in zip(bars, imi_rec):
+    ax.text(bar.get_x() + bar.get_width()/2, v + 0.4, f"{v:.1f}%", ha="center", va="bottom",
+            fontsize=8.5, fontweight="bold", color=COLORS["imi"])
+ax.set_title("A. LongPPL Gain Recovery (ICLR '25, 4K tok)", fontweight="bold")
+ax.set_ylabel("Long-Context dNLL Recovered (%)")
+ax.set_xticks(x)
+ax.set_xticklabels(models, fontsize=8.8)
+ax.set_ylim(85, 103.5)
+ax.legend(frameon=False, fontsize=8.5, loc="lower left")
+
+# Panel B: GPU Index Memory Overhead per Layer (32K -> 1024K, H_kv=2 on TP4)
+ax = axes[1]
+ns = [32, 64, 128, 256, 512, 1024]
+imi_mb   = [4.6, 5.3, 6.8, 9.8, 15.8, 27.8]
+quest_mb = [4.5, 6.9, 11.8, 21.5, 41.0, 80.0]
+ax.plot(ns, quest_mb, "s--", color=COLORS["quest"], lw=2.2, ms=6.5, label="Quest-512 Index")
+ax.plot(ns, imi_mb,   "D-",  color=COLORS["imi"],   lw=2.6, ms=6.5, label="IMI-m1730 Index")
+ax.annotate("2.9× smaller\nat 1M tokens\n(27.8 vs 80.0 MB)", xy=(1024, 27.8), xytext=(560, 52),
+            arrowprops=dict(arrowstyle="->", color=COLORS["imi"], lw=1.5),
+            fontsize=9, fontweight="bold", color=COLORS["imi"])
+ax.set_title("B. GPU Index Memory Scaling (32K → 1M)", fontweight="bold")
+ax.set_xlabel("Context Length (K tokens)")
+ax.set_ylabel("Index VRAM per Layer on TP4 GPU (MB)")
+ax.set_xticks(ns)
+ax.set_xticklabels(["32K", "64K", "128K", "256K", "512K", "1M"])
+ax.set_ylim(0, 88)
+ax.legend(frameon=False, fontsize=9, loc="upper left")
+
+fig.tight_layout()
+fig.savefig("figures/longppl_and_memory.png", dpi=180, bbox_inches="tight")
+plt.close(fig)
+print("Generated all figures cleanly!")
