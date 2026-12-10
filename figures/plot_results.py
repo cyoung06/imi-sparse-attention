@@ -27,14 +27,14 @@ COLORS = {
 # ============================================================================
 fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.4), dpi=180)
 
-# Panel A: Qwen2.5-14B-1M B=1 latency scaling (32K -> 256K)
+# Panel A: Qwen2.5-14B-1M B=1 latency scaling (32K -> 256K, unified Fixes #1-#4 backend)
 ax = axes[0]
 ctxs = [32, 64, 128, 256]
-ax.plot(ctxs, [11.25, 13.12, 17.04, 24.81], "o-", color=COLORS["dense"], lw=2.2, label="Dense FA")
-ax.plot(ctxs, [12.09, 12.74, 13.59, 15.43], "s--", color=COLORS["quest"], lw=1.8, label="Quest-512 (O(N))")
-ax.plot(ctxs, [12.05, 12.29, 12.47, 13.20], "^--", color=COLORS["ivf"], lw=1.8, label="IVF-128 (O(N))")
-ax.plot(ctxs, [13.51, 13.59, 13.94, 14.65], "D-", color=COLORS["imi"], lw=2.6, ms=6.5, label="IMI-m1730 (O(1))")
-ax.annotate("1.69× faster\nthan Dense", xy=(256, 14.65), xytext=(178, 19.2),
+ax.plot(ctxs, [12.43, 14.38, 19.52, 26.97], "o-", color=COLORS["dense"], lw=2.2, label="Dense FA")
+ax.plot(ctxs, [14.68, 15.25, 16.29, 17.77], "s--", color=COLORS["quest"], lw=1.8, label="Quest-512 (O(N))")
+ax.plot(ctxs, [14.18, 14.52, 14.83, 16.52], "^--", color=COLORS["ivf"], lw=1.8, label="IVF-128 (O(N))")
+ax.plot(ctxs, [15.76, 15.51, 16.15, 17.47], "D-", color=COLORS["imi"], lw=2.6, ms=6.5, label="IMI-m1730 (O(1))")
+ax.annotate("1.54× faster\nthan Dense", xy=(256, 17.47), xytext=(172, 21.8),
             arrowprops=dict(arrowstyle="->", color=COLORS["imi"], lw=1.5),
             fontsize=9.5, fontweight="bold", color=COLORS["imi"])
 ax.set_title("A. Qwen2.5-14B-1M (B=1 Latency)", fontweight="bold")
@@ -42,24 +42,24 @@ ax.set_xlabel("Context Length (K tokens)")
 ax.set_ylabel("Decode Latency (ms / tok, lower is better)")
 ax.set_xticks(ctxs)
 ax.set_xticklabels(["32K", "64K", "128K", "256K"])
-ax.set_ylim(9, 27)
+ax.set_ylim(10, 29.5)
 ax.legend(frameon=False, fontsize=8.5, loc="upper left")
 
 # Panel B: Batched Throughput across all 3 models (peak total KV shapes)
 ax = axes[1]
 groups = ["Qwen3.8-27B\n128K×4 (512K KV)", "Qwen2.5-14B-1M\n64K×4 (256K KV)", "Llama-3.1-8B\n128K×4 (512K KV)"]
-dense_v = [127.67, 141.55, 149.10]
-quest_v = [156.60, 161.33, 250.73]
-ivf_v   = [165.12, 183.13, 285.16]
-imi_v   = [166.16, 186.42, 293.29]
+dense_v = [127.67, 111.65, 149.10]
+quest_v = [156.60, 126.09, 250.73]
+ivf_v   = [165.12, 139.48, 285.16]
+imi_v   = [166.16, 133.98, 293.29]
 
 x = np.arange(len(groups))
 w = 0.19
 ax.bar(x - 1.5*w, dense_v, w, color=COLORS["dense"], label="Dense FA")
 ax.bar(x - 0.5*w, quest_v, w, color=COLORS["quest"], label="Quest-512")
 ax.bar(x + 0.5*w, ivf_v,   w, color=COLORS["ivf"],   label="IVF-128")
-bars = ax.bar(x + 1.5*w, imi_v, w, color=COLORS["imi"], label="IMI-m1730 (#1)")
-gains = ["+30.1%", "+31.7%", "+96.7%\n(1.97×)"]
+bars = ax.bar(x + 1.5*w, imi_v, w, color=COLORS["imi"], label="IMI-m1730")
+gains = ["+30.1%", "+20.0%", "+96.7%\n(1.97×)"]
 for bar, g in zip(bars, gains):
     ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 4, g,
             ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=COLORS["imi"])
